@@ -259,12 +259,279 @@ __global__ void tree_entries(const int32_t * labels, const char * in_v, const in
     }
 }
 
+/* Weights of the spanning-tree graph on the R rows plus a root (node R):
+ * W(i, j) = |r_i| + |r_j| - 2 |r_i & r_j| between rows (rows of one run are
+ * disjoint), W(i, R) = |r_i|. Rows of runs not in V: no edges (UINT32_MAX). */
+__global__ void tree_weights(const int32_t * O, const int32_t * rowptr, const int32_t * row_run,
+                             const int32_t * row_virt, const char * in_v, const uint32_t R, uint32_t * W)
+{
+    const size_t idx = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    const size_t N = R + 1;
+    if (idx >= N*N) {
+        return;
+    }
+    const uint32_t i = idx / N;
+    const uint32_t j = idx % N;
+    uint32_t w = UINT32_MAX;
+    if (i != j) {
+        const bool ai = (i == R) || in_v[row_run[i]];
+        const bool aj = (j == R) || in_v[row_run[j]];
+        if (ai && aj) {
+            if (i == R || j == R) {
+                const uint32_t r = (i == R) ? j : i;
+                w = rowptr[r + 1] - rowptr[r];
+            } else {
+                const int64_t sz = static_cast<int64_t>(rowptr[i + 1] - rowptr[i]) + (rowptr[j + 1] - rowptr[j]);
+                int64_t ov = 0;
+                if (row_run[i] != row_run[j]) {
+                    const int32_t v1 = min(row_virt[i], row_virt[j]);
+                    const int32_t v2 = max(row_virt[i], row_virt[j]);
+                    ov = O[static_cast<size_t>(v1)*R + v2];
+                }
+                w = static_cast<uint32_t>(sz - 2*ov);
+            }
+        }
+    }
+    W[idx] = w;
+}
+
+/* Borůvka, one round, step 1: for each node i (one block), the smallest edge to
+ * another component, key = (weight << 27) | edge id (edge id = min * N + max,
+ * so keys are unique); atomicMin into the component's best key. */
+__global__ void boruvka_min_edges(const uint32_t * W, const int32_t * comp, const uint32_t N,
+                                  unsigned long long * best)
+{
+    using Reduce = cub::BlockReduce<unsigned long long, 256>;
+    __shared__ typename Reduce::TempStorage tmp;
+    const uint32_t i = blockIdx.x;
+    const int32_t ci = comp[i];
+    unsigned long long key = ULLONG_MAX;
+    for (uint32_t j = threadIdx.x; j < N; j += blockDim.x) {
+        const uint32_t w = W[static_cast<size_t>(i)*N + j];
+        if (w != UINT32_MAX && comp[j] != ci) {
+            const unsigned long long e = static_cast<unsigned long long>(min(i, j))*N + max(i, j);
+            const unsigned long long kk = (static_cast<unsigned long long>(w) << 27) | e;
+            key = kk < key ? kk : key;
+        }
+    }
+    key = Reduce(tmp).Reduce(key, cub::Min());
+    if (threadIdx.x == 0 && key != ULLONG_MAX) {
+        atomicMin(best + ci, key);
+    }
+}
+
+/* Borůvka, one round, step 2 (one block): each component hooks to the component
+ * at the other end of its best edge (a mutual pair keeps the smaller id as the
+ * root), records that edge, then pointer jumping gives the new component of
+ * every node. A round with no best edges changes nothing. */
+__global__ void boruvka_merge(int32_t * comp, int32_t * hook, unsigned long long * best, const uint32_t N,
+                              int32_t * edges, int32_t * n_edges)
+{
+    __shared__ int changed;
+    for (uint32_t c = threadIdx.x; c < N; c += blockDim.x) {
+        hook[c] = c;
+        if (comp[c] == static_cast<int32_t>(c) && best[c] != ULLONG_MAX) {
+            const unsigned long long e = best[c] & ((1ull << 27) - 1);
+            const uint32_t u = e / N, v = e % N;
+            hook[c] = (comp[u] == static_cast<int32_t>(c)) ? comp[v] : comp[u];
+        }
+    }
+    __syncthreads();
+    for (uint32_t c = threadIdx.x; c < N; c += blockDim.x) {
+        const int32_t d = hook[c];
+        if (d != static_cast<int32_t>(c) && hook[d] == static_cast<int32_t>(c) && static_cast<int32_t>(c) < d) {
+            hook[c] = c;   // mutual best edge: c stays the root, d records the edge
+        }
+    }
+    __syncthreads();
+    for (uint32_t c = threadIdx.x; c < N; c += blockDim.x) {
+        if (hook[c] != static_cast<int32_t>(c)) {
+            const unsigned long long e = best[c] & ((1ull << 27) - 1);
+            const int32_t pos = atomicAdd(n_edges, 1);
+            edges[2*pos] = static_cast<int32_t>(e / N);
+            edges[2*pos + 1] = static_cast<int32_t>(e % N);
+        }
+    }
+    __syncthreads();
+    do {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            changed = 0;
+        }
+        __syncthreads();
+        for (uint32_t c = threadIdx.x; c < N; c += blockDim.x) {
+            const int32_t h = hook[c];
+            const int32_t hh = hook[h];
+            if (h != hh) {
+                hook[c] = hh;
+                changed = 1;
+            }
+        }
+        __syncthreads();
+    } while (changed);
+    for (uint32_t i = threadIdx.x; i < N; i += blockDim.x) {
+        comp[i] = hook[comp[i]];
+        best[i] = ULLONG_MAX;
+    }
+}
+
+/* Root the tree at node R (one block): BFS gives the parents; rows next to the
+ * root are stored in full (parent -1). Writes parent (R), children (CSR),
+ * the rows with a parent grouped by depth with their parents, and the header:
+ * hdr[0] = encoded nonzeros (sum of the tree weights), hdr[1] = number of levels
+ * L, hdr[2 + l] = start of level l + 1 in the level arrays (l = 0..L). */
+__global__ void tree_root(const uint32_t * W, const int32_t * edges, const int32_t * n_edges, const char * in_v,
+                          const int32_t * row_run, const uint32_t R, int32_t * adj_ptr, int32_t * adj,
+                          int32_t * depth, int32_t * parent, int32_t * child_ptr, int32_t * child,
+                          int32_t * lv_rows, int32_t * lv_par, long long * hdr)
+{
+    const uint32_t N = R + 1;
+    const int32_t E = *n_edges;
+    __shared__ int changed;
+    __shared__ int level;
+    __shared__ int max_depth;
+    for (uint32_t i = threadIdx.x; i <= N; i += blockDim.x) {
+        adj_ptr[i] = 0;
+    }
+    for (uint32_t i = threadIdx.x; i < N; i += blockDim.x) {
+        depth[i] = -1;
+    }
+    if (threadIdx.x == 0) {
+        hdr[0] = 0;
+        max_depth = 0;
+    }
+    __syncthreads();
+    for (int32_t e = threadIdx.x; e < E; e += blockDim.x) {
+        atomicAdd(adj_ptr + edges[2*e] + 1, 1);
+        atomicAdd(adj_ptr + edges[2*e + 1] + 1, 1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (uint32_t i = 0; i < N; ++i) {
+            adj_ptr[i + 1] += adj_ptr[i];
+        }
+    }
+    __syncthreads();
+    /* fill with a cursor per node: reuse depth as the cursor (reset after) */
+    for (uint32_t i = threadIdx.x; i < N; i += blockDim.x) {
+        depth[i] = adj_ptr[i];
+    }
+    __syncthreads();
+    for (int32_t e = threadIdx.x; e < E; e += blockDim.x) {
+        const int32_t u = edges[2*e], v = edges[2*e + 1];
+        adj[atomicAdd(depth + u, 1)] = v;
+        adj[atomicAdd(depth + v, 1)] = u;
+    }
+    __syncthreads();
+    for (uint32_t i = threadIdx.x; i < N; i += blockDim.x) {
+        depth[i] = (i == R) ? 0 : -1;
+        if (i < R) {
+            parent[i] = -1;
+        }
+    }
+    if (threadIdx.x == 0) {
+        level = 0;
+    }
+    __syncthreads();
+    do {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            changed = 0;
+        }
+        __syncthreads();
+        const int L = level;
+        for (uint32_t i = threadIdx.x; i < N; i += blockDim.x) {
+            if (depth[i] == L) {
+                for (int32_t e = adj_ptr[i]; e < adj_ptr[i + 1]; ++e) {
+                    const int32_t j = adj[e];
+                    if (depth[j] < 0) {
+                        depth[j] = L + 1;          // a tree: j has one neighbor at depth L
+                        if (i != R) {
+                            parent[j] = i;
+                        }
+                        changed = 1;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            level = L + 1;
+        }
+        __syncthreads();
+    } while (changed);
+    /* encoded nonzeros; depth of a row = BFS depth - 1 (0: full row) */
+    for (uint32_t r = threadIdx.x; r < R; r += blockDim.x) {
+        if (in_v[row_run[r]] && depth[r] > 0) {
+            const uint32_t pnode = (parent[r] < 0) ? R : parent[r];
+            atomicAdd(reinterpret_cast<unsigned long long*>(hdr), static_cast<unsigned long long>(W[static_cast<size_t>(r)*N + pnode]));
+            atomicMax(&max_depth, depth[r] - 1);
+        }
+    }
+    __syncthreads();
+    /* children CSR and the level arrays (counting sort by depth), thread 0 */
+    if (threadIdx.x == 0) {
+        for (uint32_t r = 0; r <= R; ++r) {
+            child_ptr[r] = 0;
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+            if (parent[r] >= 0) {
+                child_ptr[parent[r] + 1] += 1;
+            }
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+            child_ptr[r + 1] += child_ptr[r];
+        }
+        const int L = max_depth;
+        hdr[1] = L;
+        for (int l = 0; l <= L; ++l) {
+            hdr[2 + l] = 0;
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+            if (parent[r] >= 0) {
+                hdr[2 + depth[r] - 1] += 1;     // effective depth >= 1: counts at index depth
+            }
+        }
+        /* hdr[2 + l] = start of level l + 1 */
+        long long acc = 0;
+        for (int l = 0; l <= L; ++l) {
+            const long long c = (l < L) ? hdr[2 + l + 1] : 0;
+            hdr[2 + l] = acc;
+            acc += c;
+        }
+        /* fill children and levels; adj_ptr reused as cursors */
+        for (uint32_t r = 0; r < R; ++r) {
+            adj_ptr[r] = child_ptr[r];
+        }
+        for (int l = 0; l <= L; ++l) {
+            adj_ptr[R + 1 + l] = 0;
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+            if (parent[r] >= 0) {
+                child[adj_ptr[parent[r]]++] = r;
+                const int l = depth[r] - 1;             // effective depth, >= 1
+                const long long pos = hdr[2 + l - 1] + adj_ptr[R + 1 + l - 1]++;
+                lv_rows[pos] = r;
+                lv_par[pos] = parent[r];
+            }
+        }
+    }
+}
+
 __global__ void unpack_entries(const int64_t * pay, int32_t * cols, float * vals, const size_t count)
 {
     const size_t i = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
     if (i < count) {
         cols[i] = static_cast<int32_t>(pay[i] >> 1);
         vals[i] = (pay[i] & 1) ? -1.0f : 1.0f;
+    }
+}
+
+__global__ void iota_nodes(int32_t * x, const uint32_t count)
+{
+    const uint32_t i = threadIdx.x + blockIdx.x*blockDim.x;
+    if (i < count) {
+        x[i] = static_cast<int32_t>(i);
     }
 }
 
@@ -476,7 +743,14 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     const bool tree = o.tree && s > 1 && affinity.linear_in_v() &&
                       static_cast<uint64_t>(R)*R <= (uint64_t(1) << 26);
     int32_t * d_PO = nullptr;            // R x R overlap counts (virtual indices)
-    int32_t * h_PO = nullptr;            // pinned host copy
+    uint32_t * d_W = nullptr;            // (R + 1)^2 tree graph weights
+    int32_t * d_comp = nullptr;          // R + 1: component of each node (Borůvka)
+    int32_t * d_hook = nullptr;          // R + 1
+    unsigned long long * d_tbest = nullptr;  // R + 1: best edge key per component
+    int32_t * d_edges = nullptr;         // 2 R: tree edges; then n_edges (1)
+    int32_t * d_adj = nullptr;           // adjacency: ptr (R + 2 + levels), list (2 R), depth (R + 1)
+    long long * d_hdr = nullptr;         // header: nonzeros, levels, level starts (R + 3)
+    long long * h_hdr = nullptr;         // pinned host copy
     int32_t * d_tcount = nullptr;       // s n + 1
     int32_t * d_toff = nullptr;         // s n + 1
     int32_t * d_tkeys = nullptr;        // s n
@@ -487,7 +761,7 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     float * d_tvals = nullptr;          // s n
     int32_t * d_trowptr = nullptr;      // R + 1
     int32_t * d_tree = nullptr;         // parent (R), child_ptr (R + 1), child (R), row_run (R), row_clus (R),
-                                        // level rows (R), level parents (R)
+                                        // level rows (R), level parents (R), row_virt (R)
     std::vector<int32_t> h_row_run(R), h_row_clus(R), h_row_virt(R);
     for (uint32_t t = 0; t < s; ++t) {
         for (uint32_t c = 0; c < L.ks[t]; ++c) {
@@ -499,7 +773,14 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     }
     if (tree) {
         CHECK_CUDA_ERROR(cudaMalloc(&d_PO, sizeof(int32_t)*R*R));
-        CHECK_CUDA_ERROR(cudaMallocHost(&h_PO, sizeof(int32_t)*R*R));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_W, sizeof(uint32_t)*(R + 1)*(R + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_comp, sizeof(int32_t)*(R + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_hook, sizeof(int32_t)*(R + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tbest, sizeof(unsigned long long)*(R + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_edges, sizeof(int32_t)*(2*R + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_adj, sizeof(int32_t)*(2*R + 3 + 2*R + R + 1 + R + 2)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_hdr, sizeof(long long)*(R + 3)));
+        CHECK_CUDA_ERROR(cudaMallocHost(&h_hdr, sizeof(long long)*(R + 3)));
         CHECK_CUDA_ERROR(cudaMalloc(&d_tcount, sizeof(int32_t)*(sn + 1)));
         CHECK_CUDA_ERROR(cudaMalloc(&d_toff, sizeof(int32_t)*(sn + 1)));
         CHECK_CUDA_ERROR(cudaMalloc(&d_tkeys, sizeof(int32_t)*sn));
@@ -509,9 +790,10 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
         CHECK_CUDA_ERROR(cudaMalloc(&d_tcols, sizeof(int32_t)*sn));
         CHECK_CUDA_ERROR(cudaMalloc(&d_tvals, sizeof(float)*sn));
         CHECK_CUDA_ERROR(cudaMalloc(&d_trowptr, sizeof(int32_t)*(R + 1)));
-        CHECK_CUDA_ERROR(cudaMalloc(&d_tree, sizeof(int32_t)*(7*R + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tree, sizeof(int32_t)*(8*R + 1)));
         CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 3*R + 1, h_row_run.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
         CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 4*R + 1, h_row_clus.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 7*R + 1, h_row_virt.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
     }
 
     /* CUB temporary storage: radix sort of the V entries, per-instance sums
@@ -577,117 +859,52 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     /* Tree encoding of V for the current labels (V with the plain row
      * pointers d_rowptr must be built first). Returns false if the encoding
      * has 0.9 or more times the nonzeros of V (then V is used). The minimum
-     * spanning tree (Prim, O(R^2)) is computed on the host from the overlap
-     * counts; everything else is on the GPU. */
+     * spanning tree is built on the GPU; the host reads only the encoded
+     * nonzeros and the level offsets. */
     const bool tree_log = getenv("POPCORN_STACKED_LOG") != nullptr;
-    std::vector<int32_t> h_rowptr(R + 1), h_parent(R), h_child_ptr(R + 1), h_child(R), h_lv(2*R);
     std::vector<int32_t> h_level_start;
-    std::vector<int64_t> key(R);
-    std::vector<char> done(R);
     int64_t enc_nnz_last = 0;
     auto tree_encode = [&](const int32_t nnz, cusparseSpMatDescr_t& Venc) -> bool {
         const unsigned blocks_n = static_cast<unsigned>((n + threads - 1) / threads);
         CHECK_CUDA_ERROR(cudaMemsetAsync(d_PO, 0, sizeof(int32_t)*R*R));
         pair_overlaps<<<blocks_n, threads>>>(d_labels, d_in_v, d_koff, s, n, R, d_PO);
-        CHECK_CUDA_ERROR(cudaMemcpy(h_PO, d_PO, sizeof(int32_t)*R*R, cudaMemcpyDeviceToHost));
-        CHECK_CUDA_ERROR(cudaMemcpy(h_rowptr.data(), d_rowptr, sizeof(int32_t)*(R + 1), cudaMemcpyDeviceToHost));
-        /* Prim over the rows of the runs in V, with a root: key = cost to attach */
-        std::vector<int32_t> active;
-        for (uint32_t r = 0; r < R; ++r) {
-            h_parent[r] = -1;
-            if (in_v[h_row_run[r]]) {
-                active.push_back(static_cast<int32_t>(r));
-                key[r] = h_rowptr[r + 1] - h_rowptr[r];
-                done[r] = 0;
-            }
+        /* Minimum spanning tree on the GPU (Borůvka on the dense graph of the rows
+         * plus a root), then rooted at the root by a BFS */
+        const uint32_t N = R + 1;
+        tree_weights<<<static_cast<unsigned>((static_cast<size_t>(N)*N + threads - 1)/threads), threads>>>(
+            d_PO, d_rowptr, d_tree + 3*R + 1, d_tree + 7*R + 1, d_in_v, R, d_W);
+        iota_nodes<<<(N + threads - 1)/threads, threads>>>(d_comp, N);
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_tbest, 0xff, sizeof(unsigned long long)*N));
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_edges + 2*R, 0, sizeof(int32_t)));
+        int rounds = 1;
+        while ((1u << rounds) < N) {
+            ++rounds;
         }
-        auto weight = [&](const int32_t r1, const int32_t r2) -> int64_t {
-            const int64_t sz = static_cast<int64_t>(h_rowptr[r1 + 1] - h_rowptr[r1]) + (h_rowptr[r2 + 1] - h_rowptr[r2]);
-            if (h_row_run[r1] == h_row_run[r2]) {
-                return sz;     // clusters of one run are disjoint
-            }
-            const int32_t v1 = std::min(h_row_virt[r1], h_row_virt[r2]);
-            const int32_t v2 = std::max(h_row_virt[r1], h_row_virt[r2]);
-            return sz - 2*static_cast<int64_t>(h_PO[static_cast<size_t>(v1)*R + v2]);
-        };
-        std::vector<int32_t> order;   // rows in the order they join the tree (parents before children)
-        order.reserve(active.size());
-        for (size_t step = 0; step < active.size(); ++step) {
-            int32_t v = -1;
-            for (const int32_t r : active) {
-                if (!done[r] && (v < 0 || key[r] < key[v])) {
-                    v = r;
-                }
-            }
-            done[v] = 1;
-            order.push_back(v);
-            for (const int32_t r : active) {
-                if (!done[r]) {
-                    const int64_t w = weight(r, v);
-                    if (w < key[r]) {
-                        key[r] = w;
-                        h_parent[r] = v;
-                    }
-                }
-            }
-        }
-        int64_t enc_nnz = 0;
-        for (const int32_t r : active) {
-            enc_nnz += key[r];
-        }
-        enc_nnz_last = enc_nnz;
-        if (enc_nnz >= 0.9*static_cast<double>(nnz)) {
-            return false;
-        }
-        /* children (CSR) and levels by depth */
-        std::fill(h_child_ptr.begin(), h_child_ptr.end(), 0);
-        for (const int32_t r : active) {
-            if (h_parent[r] >= 0) {
-                h_child_ptr[h_parent[r] + 1] += 1;
-            }
-        }
-        for (uint32_t r = 0; r < R; ++r) {
-            h_child_ptr[r + 1] += h_child_ptr[r];
-        }
-        std::vector<int32_t> fill(h_child_ptr.begin(), h_child_ptr.end() - 1);
-        std::vector<int32_t> depth(R, 0);
-        int32_t max_depth = 0;
-        for (const int32_t r : order) {
-            if (h_parent[r] >= 0) {
-                h_child[fill[h_parent[r]]++] = r;
-                depth[r] = depth[h_parent[r]] + 1;
-                max_depth = std::max(max_depth, depth[r]);
-            }
-        }
-        h_level_start.assign(max_depth + 2, 0);
-        for (const int32_t r : order) {
-            if (depth[r] > 0) {
-                h_level_start[depth[r] + 1] += 1;
-            }
-        }
-        for (int32_t d = 1; d <= max_depth; ++d) {
-            h_level_start[d + 1] += h_level_start[d];
-        }
-        std::vector<int32_t> lpos(h_level_start.begin(), h_level_start.end());
-        const int32_t n_child = h_level_start[max_depth + 1];
-        for (const int32_t r : order) {
-            if (depth[r] > 0) {
-                const int32_t i = lpos[depth[r]]++;
-                h_lv[i] = r;
-                h_lv[n_child + i] = h_parent[r];
-            }
+        for (int round = 0; round <= rounds; ++round) {
+            boruvka_min_edges<<<N, 256>>>(d_W, d_comp, N, d_tbest);
+            boruvka_merge<<<1, 1024>>>(d_comp, d_hook, d_tbest, N, d_edges, d_edges + 2*R);
         }
         int32_t * d_parent = d_tree;
         int32_t * d_child_ptr = d_tree + R;
         int32_t * d_child = d_tree + 2*R + 1;
-        CHECK_CUDA_ERROR(cudaMemcpy(d_parent, h_parent.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
-        CHECK_CUDA_ERROR(cudaMemcpy(d_child_ptr, h_child_ptr.data(), sizeof(int32_t)*(R + 1), cudaMemcpyHostToDevice));
-        CHECK_CUDA_ERROR(cudaMemcpy(d_child, h_child.data(), sizeof(int32_t)*std::max(n_child, 1),
-                                    cudaMemcpyHostToDevice));
-        CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 5*R + 1, h_lv.data(), sizeof(int32_t)*std::max(n_child, 1),
-                                    cudaMemcpyHostToDevice));
-        CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 6*R + 1, h_lv.data() + n_child, sizeof(int32_t)*std::max(n_child, 1),
-                                    cudaMemcpyHostToDevice));
+        int32_t * d_adj_ptr = d_adj;                        // R + 2 + levels
+        int32_t * d_adj_list = d_adj + 2*R + 3;             // 2 R
+        int32_t * d_depth = d_adj + 4*R + 3;                // R + 1
+        tree_root<<<1, 1024>>>(d_W, d_edges, d_edges + 2*R, d_in_v, d_tree + 3*R + 1, R, d_adj_ptr, d_adj_list,
+                               d_depth, d_parent, d_child_ptr, d_child, d_tree + 5*R + 1, d_tree + 6*R + 1, d_hdr);
+        CHECK_CUDA_ERROR(cudaMemcpy(h_hdr, d_hdr, sizeof(long long)*(R + 3), cudaMemcpyDeviceToHost));
+        const int64_t enc_nnz = h_hdr[0];
+        const int levels = static_cast<int>(h_hdr[1]);
+        enc_nnz_last = enc_nnz;
+        if (enc_nnz >= 0.9*static_cast<double>(nnz)) {
+            return false;
+        }
+        /* level l (1..levels) is [h_level_start[l], h_level_start[l + 1]) */
+        h_level_start.assign(levels + 2, 0);
+        for (int l = 1; l <= levels; ++l) {
+            h_level_start[l] = static_cast<int32_t>(h_hdr[2 + l - 1]);
+        }
+        h_level_start[levels + 1] = static_cast<int32_t>(h_hdr[2 + levels]);
         /* entries: count, scan, write, sort by row (stable: columns stay increasing) */
         const int32_t * d_row_run = d_tree + 3*R + 1;
         const int32_t * d_row_clus = d_tree + 4*R + 1;
@@ -948,7 +1165,14 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     CHECK_CUDA_ERROR(cudaFree(d_best_count));
     CHECK_CUDA_ERROR(cudaFree(d_map));
     CHECK_CUDA_ERROR(cudaFree(d_PO));
-    CHECK_CUDA_ERROR(cudaFreeHost(h_PO));
+    CHECK_CUDA_ERROR(cudaFree(d_W));
+    CHECK_CUDA_ERROR(cudaFree(d_comp));
+    CHECK_CUDA_ERROR(cudaFree(d_hook));
+    CHECK_CUDA_ERROR(cudaFree(d_tbest));
+    CHECK_CUDA_ERROR(cudaFree(d_edges));
+    CHECK_CUDA_ERROR(cudaFree(d_adj));
+    CHECK_CUDA_ERROR(cudaFree(d_hdr));
+    CHECK_CUDA_ERROR(cudaFreeHost(h_hdr));
     CHECK_CUDA_ERROR(cudaFree(d_tcount));
     CHECK_CUDA_ERROR(cudaFree(d_toff));
     CHECK_CUDA_ERROR(cudaFree(d_tkeys));
