@@ -17,12 +17,20 @@ def X():
     dict(kernel="rbf"),
     dict(algorithm="cuml"),
     dict(gamma=-1.0),
-    dict(fp16=True),                               # fp16 needs algorithm="flash"
     dict(max_iter=0),
 ])
 def test_kernel_kmeans_bad_arguments(X, kwargs):
     with pytest.raises(ValueError):
         popcorn.KernelKMeans(4, **kwargs).fit(X)
+
+
+@pytest.mark.parametrize("algorithm", ["popcorn", "flash"])
+def test_fp16_range(X, algorithm):
+    """fp16 needs |x| <= 65504 (popcorn: the Gram matrix of the kernel matrix)"""
+    with pytest.raises(ValueError, match="65504"):
+        popcorn.KernelKMeans(4, fp16=True, algorithm=algorithm).fit(X * 1e5)
+    with pytest.raises(ValueError, match="65504"):
+        popcorn.KernelKMeansNormCut(4, fp16=True, algorithm=algorithm).fit(X * 1e5)
 
 
 @pytest.mark.parametrize("n_clusters", [0, 201])

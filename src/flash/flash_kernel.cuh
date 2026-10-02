@@ -132,4 +132,33 @@ void flash_compute_E_cross(const void * d_Q,
                            const FlashKernelParams params,
                            cudaStream_t stream = 0);
 
+/**
+ * @brief Stacked instances: add E = K V^T to d_E for a stacked indicator V
+ * with r_pad rows, where each point belongs to up to s_rows rows (one per
+ * instance). Same K tiles and products as flash_compute_E; the clusters of a
+ * block are given as a list of windows of FLASH_WINDOW rows.
+ *
+ * @param d_rows    n_pad x s_rows: the rows of V of each sorted point (-1: none)
+ * @param d_inv_len r_pad values: V(r, q) = inv_len[r] for the rows of q
+ * @param d_wptr    n_blocks + 1 offsets into d_win
+ * @param d_win     window bases (multiples of FLASH_WINDOW), sorted within a block
+ * @param d_E       n_pad x r_pad row-major, must be zero on entry
+ */
+void flash_compute_E_stacked(const void * d_P,
+                             const FlashPrecision precision,
+                             const float * d_sqnorms,
+                             const int32_t * d_rows,
+                             const int s_rows,
+                             const float * d_inv_len,
+                             const int32_t * d_wptr,
+                             const int32_t * d_win,
+                             const FlashWorkItem * d_work,
+                             const int n_work,
+                             float * d_E,
+                             const int n_pad,
+                             const int d_pad,
+                             const int r_pad,
+                             const FlashKernelParams params,
+                             cudaStream_t stream = 0);
+
 #endif

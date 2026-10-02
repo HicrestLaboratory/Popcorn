@@ -21,13 +21,31 @@ struct Options
     float coef0 = 1.0f;
     int degree = 2;
     bool zscore = false;
-    bool fp16 = false;                   // flash only
+    bool fp16 = false;                   // Gram matrix with FP16 inputs, FP32 accumulation (flash: every pass;
+                                         // popcorn: once for the stored kernel matrix, dense points only)
     uint64_t max_iter = 300;
     float tol = 1e-4f;
     bool check_converged = true;
     int device = 0;
     float sigma = 0.0f;                  // normalized cut only: K = sigma D^-1 + D^-1 A D^-1
     std::vector<int32_t> init_labels;    // initial clusters (n values in [0, k)); empty: point i in i mod k
+                                         // (stacked runs: n values per run, run after run; empty: seed points)
+    /* Stacked runs (kernel k-means and normalized cut, all fit_* except fit_kmeans*):
+     * several instances share one kernel or affinity matrix, and each iteration
+     * computes the sums of all instances with one product (stacked.cuh).
+     * n_runs > 1: n_runs instances with k clusters and different initial
+     * clusters; the result is the run with the lowest score.
+     * k_list: one instance per value (the k argument must be 0); the result has
+     * all runs in run_*, and labels, score, ncut, n_iter are not set.
+     * Seed points: k distinct random points per run; each point starts in the
+     * cluster of the nearest seed in feature space. */
+    uint32_t n_runs = 1;
+    std::vector<uint32_t> k_list;
+    bool init_seeds = false;             // initial clusters from random seed points (also with n_runs = 1)
+    uint64_t seed = 0;                   // random generator seed for the seed points
+    std::vector<int32_t> seed_points;    // given seed points (k_t per run, run after run) instead of random ones
+    bool match_clusters = true;          // stacked runs: renumber clusters to match a reference run
+    bool force_stacked = false;          // use the stacked code also for one run (for benchmarks)
     /* Standard k-means (fit_kmeans*) */
     std::string precision = "tf32";      // dense points: "tf32", "fp32", or "fp16" (FP16 inputs, FP32 accumulation)
     std::string v_format = "auto";       // cluster indicator V in the update: "auto", "dense", "sparse"
@@ -54,6 +72,13 @@ struct Result
     double init_seconds = 0.0;  // constructor (copy to the GPU, kernel matrix for popcorn)
     double run_seconds = 0.0;   // k-means iterations
     double ncut = 0.0;          // normalized cut value (fit_ncut* only)
+    /* Stacked runs only: one entry per run */
+    std::vector<uint32_t> run_k;
+    std::vector<std::vector<uint32_t>> run_labels;
+    std::vector<double> run_score;
+    std::vector<double> run_ncut;
+    std::vector<uint64_t> run_n_iter;
+    uint32_t best_run = 0;      // n_runs > 1: the run in labels, score, ncut, n_iter
 };
 
 /* Points: row-major n x d float32 array in host memory */

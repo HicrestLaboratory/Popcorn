@@ -66,6 +66,22 @@ class FlashKmeans
      * device array in input order (overwritten). Used for normalized cuts. */
     void affinity_sums(float * d_F);
 
+    /* Stacked instances (stacked.cuh). F = K V^T for the stacked indicator V
+     * (n x R row-major, input order); only the columns of the instances in
+     * groups are written. d_labels: s x n labels in input order (-1: point
+     * not in V). groups: instances that share one pass; the points are sorted
+     * by the labels of the first instance of a group, and each K tile is used
+     * for all instances of the group. row (host and device): virtual index
+     * koff[t] + c -> row of V. Needs k >= R + 1 (constructor). Returns the
+     * number of windows (block, window of FLASH_WINDOW rows) of each group.
+     * count_only: only the windows (no product). */
+    std::vector<int64_t> stacked_sums(const std::vector<std::vector<uint32_t>>& groups, uint32_t s, uint32_t R,
+                                      const int32_t * d_all_labels, const uint32_t * h_ks, const uint32_t * h_koff,
+                                      const int32_t * h_row, float * d_F, bool count_only = false);
+
+    int blocks() const { return n_blocks; }
+    int padded_features() const { return d_pad; }
+
   private:
     const size_t n;
     const uint32_t d, k;
@@ -120,6 +136,23 @@ class FlashKmeans
 
     /* Sort the points by d_labels (labels of the current sorted order) */
     void sort_by_labels();
+
+    /* stacked_sums buffers (allocated on the first call) */
+    uint32_t st_s = 0, st_R = 0;
+    int st_words = 0;
+    int32_t * d_st_rows = nullptr;     // n_pad x s
+    int32_t * d_st_lrow = nullptr;     // R: virtual index -> row of the group (-1: not in the group)
+    int32_t * d_st_grow = nullptr;     // R: row of the group -> row of V
+    uint32_t * d_st_inst = nullptr;    // s: instances of the group
+    uint32_t * d_st_koff = nullptr;    // s
+    uint32_t * d_st_mask = nullptr;    // n_blocks x words
+    int32_t * d_st_wcount = nullptr;   // n_blocks + 1
+    int32_t * d_st_wptr = nullptr;     // n_blocks + 1
+    int32_t * d_st_win = nullptr;      // n_blocks x (R_pad / FLASH_WINDOW)
+    float * d_st_ones = nullptr;       // R_pad
+    float * d_st_E = nullptr;          // n_pad x R_pad
+    void * d_st_temp = nullptr;
+    size_t st_temp_bytes = 0;
 };
 
 #endif

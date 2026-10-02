@@ -4,6 +4,7 @@
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -34,6 +35,23 @@ py::dict to_dict(const popcorn::Result& result)
     d["init_seconds"] = result.init_seconds;
     d["run_seconds"] = result.run_seconds;
     d["ncut"] = result.ncut;
+    if (!result.run_k.empty()) {
+        const size_t s = result.run_k.size();
+        const size_t n = result.run_labels[0].size();
+        py::array_t<int32_t> run_labels({static_cast<py::ssize_t>(s), static_cast<py::ssize_t>(n)});
+        int32_t * rl = run_labels.mutable_data();
+        for (size_t t = 0; t < s; ++t) {
+            for (size_t a = 0; a < n; ++a) {
+                rl[t*n + a] = static_cast<int32_t>(result.run_labels[t][a]);
+            }
+        }
+        d["run_labels"] = run_labels;
+        d["run_k"] = py::array_t<uint32_t>(static_cast<py::ssize_t>(s), result.run_k.data());
+        d["run_score"] = py::array_t<double>(static_cast<py::ssize_t>(s), result.run_score.data());
+        d["run_ncut"] = py::array_t<double>(static_cast<py::ssize_t>(s), result.run_ncut.data());
+        d["run_n_iter"] = py::array_t<uint64_t>(static_cast<py::ssize_t>(s), result.run_n_iter.data());
+        d["best_run"] = result.best_run;
+    }
     return d;
 }
 
@@ -57,24 +75,56 @@ popcorn::Options make_options(const std::string& algorithm, const std::string& k
     return options;
 }
 
-/* options.init_labels from None or an array of n labels */
+/* options.init_labels from None, an array of n labels, or (stacked runs) an
+ * array of n_runs x n labels */
 void set_init_labels(popcorn::Options& options, const py::object& init_labels)
 {
     if (init_labels.is_none()) {
         return;
     }
     const IntArray labels = py::cast<IntArray>(init_labels);
-    if (labels.ndim() != 1) {
-        throw std::invalid_argument("init_labels must be a 1-D array");
+    if (labels.ndim() != 1 && labels.ndim() != 2) {
+        throw std::invalid_argument("init_labels must be a 1-D array (or 2-D, one row per run)");
     }
-    options.init_labels.assign(labels.data(), labels.data() + labels.shape(0));
+    options.init_labels.assign(labels.data(), labels.data() + labels.size());
+}
+
+/* Stacked runs: None, or a dict with n_runs, k_list, init_seeds, seed, match */
+void set_stacked(popcorn::Options& options, const py::object& stacked)
+{
+    if (stacked.is_none()) {
+        return;
+    }
+    const py::dict s = py::cast<py::dict>(stacked);
+    if (s.contains("n_runs")) {
+        options.n_runs = py::cast<uint32_t>(s["n_runs"]);
+    }
+    if (s.contains("k_list") && !s["k_list"].is_none()) {
+        options.k_list = py::cast<std::vector<uint32_t>>(s["k_list"]);
+    }
+    if (s.contains("init_seeds")) {
+        options.init_seeds = py::cast<bool>(s["init_seeds"]);
+    }
+    if (s.contains("seed")) {
+        options.seed = py::cast<uint64_t>(s["seed"]);
+    }
+    if (s.contains("seed_points") && !s["seed_points"].is_none()) {
+        const IntArray points = py::cast<IntArray>(s["seed_points"]);
+        options.seed_points.assign(points.data(), points.data() + points.size());
+    }
+    if (s.contains("force")) {
+        options.force_stacked = py::cast<bool>(s["force"]);
+    }
+    if (s.contains("match")) {
+        options.match_clusters = py::cast<bool>(s["match"]);
+    }
 }
 
 py::dict fit(const FloatArray& X, const uint32_t n_clusters, const std::string& algorithm,
              const std::string& kernel, const double gamma, const double coef0, const int degree,
              const bool zscore, const bool fp16, const uint64_t max_iter, const double tol,
              const bool check_convergence, const int device,
-                const py::object& init_labels)
+                const py::object& init_labels, const py::object& stacked)
 {
     if (X.ndim() != 2) {
         throw std::invalid_argument("X must be a 2-D array (n_samples, n_features)");
@@ -82,6 +132,7 @@ py::dict fit(const FloatArray& X, const uint32_t n_clusters, const std::string& 
     popcorn::Options options = make_options(algorithm, kernel, gamma, coef0, degree, zscore, fp16,
                                                   max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
+    set_stacked(options, stacked);
     const size_t n = static_cast<size_t>(X.shape(0));
     const uint32_t d = static_cast<uint32_t>(X.shape(1));
     const float * data = X.data();
@@ -95,7 +146,7 @@ py::dict fit(const FloatArray& X, const uint32_t n_clusters, const std::string& 
 
 py::dict fit_precomputed(const FloatArray& K, const uint32_t n_clusters, const uint64_t max_iter,
                          const double tol, const bool check_convergence, const int device,
-                const py::object& init_labels)
+                const py::object& init_labels, const py::object& stacked)
 {
     if (K.ndim() != 2 || K.shape(0) != K.shape(1)) {
         throw std::invalid_argument("the kernel matrix must be a square 2-D array (n_samples, n_samples)");
@@ -103,6 +154,7 @@ py::dict fit_precomputed(const FloatArray& K, const uint32_t n_clusters, const u
     popcorn::Options options = make_options("popcorn", "linear", -1.0, 1.0, 2, false, false,
                                                   max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
+    set_stacked(options, stacked);
     const size_t n = static_cast<size_t>(K.shape(0));
     const float * data = K.data();
     popcorn::Result result;
@@ -117,7 +169,7 @@ py::dict fit_ncut(const FloatArray& X, const uint32_t n_clusters, const std::str
                   const std::string& affinity, const double gamma, const double coef0, const int degree,
                   const double sigma, const bool zscore, const bool fp16, const uint64_t max_iter,
                   const double tol, const bool check_convergence, const int device,
-                const py::object& init_labels)
+                const py::object& init_labels, const py::object& stacked)
 {
     if (X.ndim() != 2) {
         throw std::invalid_argument("X must be a 2-D array (n_samples, n_features)");
@@ -125,6 +177,7 @@ py::dict fit_ncut(const FloatArray& X, const uint32_t n_clusters, const std::str
     popcorn::Options options = make_options(algorithm, affinity, gamma, coef0, degree, zscore, fp16,
                                             max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
+    set_stacked(options, stacked);
     options.sigma = static_cast<float>(sigma);
     const size_t n = static_cast<size_t>(X.shape(0));
     const uint32_t d = static_cast<uint32_t>(X.shape(1));
@@ -139,7 +192,7 @@ py::dict fit_ncut(const FloatArray& X, const uint32_t n_clusters, const std::str
 
 py::dict fit_ncut_dense(const FloatArray& A, const uint32_t n_clusters, const double sigma,
                         const uint64_t max_iter, const double tol, const bool check_convergence, const int device,
-                const py::object& init_labels)
+                const py::object& init_labels, const py::object& stacked)
 {
     if (A.ndim() != 2 || A.shape(0) != A.shape(1)) {
         throw std::invalid_argument("the affinity matrix must be a square 2-D array (n_samples, n_samples)");
@@ -147,6 +200,7 @@ py::dict fit_ncut_dense(const FloatArray& A, const uint32_t n_clusters, const do
     popcorn::Options options = make_options("popcorn", "linear", -1.0, 1.0, 2, false, false,
                                             max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
+    set_stacked(options, stacked);
     options.sigma = static_cast<float>(sigma);
     const size_t n = static_cast<size_t>(A.shape(0));
     const float * data = A.data();
@@ -163,7 +217,7 @@ using Int64Array = py::array_t<int64_t, py::array::c_style | py::array::forcecas
 py::dict fit_ncut_sparse(const Int64Array& indptr, const IntArray& indices, const FloatArray& values,
                          const uint32_t n_clusters, const double sigma, const uint64_t max_iter,
                          const double tol, const bool check_convergence, const int device,
-                const py::object& init_labels)
+                const py::object& init_labels, const py::object& stacked)
 {
     if (indptr.ndim() != 1 || indptr.shape(0) < 2 || indices.ndim() != 1 || values.ndim() != 1 ||
         indices.shape(0) != values.shape(0)) {
@@ -176,6 +230,7 @@ py::dict fit_ncut_sparse(const Int64Array& indptr, const IntArray& indices, cons
     popcorn::Options options = make_options("popcorn", "linear", -1.0, 1.0, 2, false, false,
                                             max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
+    set_stacked(options, stacked);
     options.sigma = static_cast<float>(sigma);
     const int64_t * p = indptr.data();
     const int32_t * idx = indices.data();
@@ -191,7 +246,7 @@ py::dict fit_ncut_sparse(const Int64Array& indptr, const IntArray& indices, cons
 py::dict fit_precomputed_sparse(const Int64Array& indptr, const IntArray& indices, const FloatArray& values,
                                 const uint32_t n_clusters, const uint64_t max_iter, const double tol,
                                 const bool check_convergence, const int device,
-                const py::object& init_labels)
+                const py::object& init_labels, const py::object& stacked)
 {
     if (indptr.ndim() != 1 || indptr.shape(0) < 2 || indices.ndim() != 1 || values.ndim() != 1 ||
         indices.shape(0) != values.shape(0)) {
@@ -204,6 +259,7 @@ py::dict fit_precomputed_sparse(const Int64Array& indptr, const IntArray& indice
     popcorn::Options options = make_options("popcorn", "linear", -1.0, 1.0, 2, false, false,
                                                   max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
+    set_stacked(options, stacked);
     const int64_t * p = indptr.data();
     const int32_t * idx = indices.data();
     const float * val = values.data();
@@ -240,12 +296,13 @@ py::dict fit_sparse(const Int64Array& indptr, const IntArray& indices, const Flo
                     const uint32_t n_features, const uint32_t n_clusters, const std::string& kernel,
                     const double gamma, const double coef0, const int degree, const uint64_t max_iter,
                     const double tol, const bool check_convergence, const int device,
-                const py::object& init_labels)
+                const py::object& init_labels, const py::object& stacked)
 {
     const SparsePoints p = check_sparse_points(indptr, indices, values);
     popcorn::Options options = make_options("popcorn", kernel, gamma, coef0, degree, false, false,
                                                   max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
+    set_stacked(options, stacked);
     popcorn::Result result;
     {
         py::gil_scoped_release release;
@@ -259,12 +316,13 @@ py::dict fit_ncut_sparse_points(const Int64Array& indptr, const IntArray& indice
                                 const double gamma, const double coef0, const int degree, const double sigma,
                                 const uint64_t max_iter, const double tol, const bool check_convergence,
                                 const int device,
-                const py::object& init_labels)
+                const py::object& init_labels, const py::object& stacked)
 {
     const SparsePoints p = check_sparse_points(indptr, indices, values);
     popcorn::Options options = make_options("popcorn", affinity, gamma, coef0, degree, false, false,
                                             max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
+    set_stacked(options, stacked);
     options.sigma = static_cast<float>(sigma);
     popcorn::Result result;
     {
@@ -429,14 +487,16 @@ PYBIND11_MODULE(_popcorn, m)
           py::arg("algorithm") = "popcorn", py::arg("kernel") = "gaussian", py::arg("gamma") = -1.0,
           py::arg("coef0") = 1.0, py::arg("degree") = 2, py::arg("zscore") = false, py::arg("fp16") = false,
           py::arg("max_iter") = 300, py::arg("tol") = 1e-4, py::arg("check_convergence") = true,
-          py::arg("device") = 0, py::arg("init_labels") = py::none());
+          py::arg("device") = 0, py::arg("init_labels") = py::none(),
+          py::arg("stacked") = py::none());
 
     m.def("fit_precomputed", &fit_precomputed,
           "Cluster with a precomputed symmetric kernel matrix K (float32, n x n; Popcorn). Returns a "
           "dict with labels, score, n_iter, init_seconds, run_seconds.",
           py::arg("K"), py::arg("n_clusters"), py::kw_only(),
           py::arg("max_iter") = 300, py::arg("tol") = 1e-4, py::arg("check_convergence") = true,
-          py::arg("device") = 0, py::arg("init_labels") = py::none());
+          py::arg("device") = 0, py::arg("init_labels") = py::none(),
+          py::arg("stacked") = py::none());
 
     m.def("fit_precomputed_sparse", &fit_precomputed_sparse,
           "Cluster with a precomputed sparse symmetric kernel matrix in CSR (indptr int64, indices int32 "
@@ -444,7 +504,8 @@ PYBIND11_MODULE(_popcorn, m)
           "init_seconds, run_seconds.",
           py::arg("indptr"), py::arg("indices"), py::arg("values"), py::arg("n_clusters"), py::kw_only(),
           py::arg("max_iter") = 300, py::arg("tol") = 1e-4, py::arg("check_convergence") = true,
-          py::arg("device") = 0, py::arg("init_labels") = py::none());
+          py::arg("device") = 0, py::arg("init_labels") = py::none(),
+          py::arg("stacked") = py::none());
 
     m.def("fit_sparse", &fit_sparse,
           "Cluster sparse points P in CSR (indptr int64, indices int32 sorted within each row, values "
@@ -453,14 +514,16 @@ PYBIND11_MODULE(_popcorn, m)
           py::arg("indptr"), py::arg("indices"), py::arg("values"), py::arg("n_features"), py::arg("n_clusters"),
           py::kw_only(), py::arg("kernel") = "gaussian", py::arg("gamma") = -1.0, py::arg("coef0") = 1.0,
           py::arg("degree") = 2, py::arg("max_iter") = 300, py::arg("tol") = 1e-4,
-          py::arg("check_convergence") = true, py::arg("device") = 0, py::arg("init_labels") = py::none());
+          py::arg("check_convergence") = true, py::arg("device") = 0, py::arg("init_labels") = py::none(),
+          py::arg("stacked") = py::none());
 
     m.def("fit_ncut_sparse_points", &fit_ncut_sparse_points,
           "Normalized cut of the affinity kappa(P P^T) for sparse points P in CSR (Popcorn only).",
           py::arg("indptr"), py::arg("indices"), py::arg("values"), py::arg("n_features"), py::arg("n_clusters"),
           py::kw_only(), py::arg("affinity") = "gaussian", py::arg("gamma") = -1.0, py::arg("coef0") = 1.0,
           py::arg("degree") = 2, py::arg("sigma") = 0.0, py::arg("max_iter") = 300, py::arg("tol") = 1e-4,
-          py::arg("check_convergence") = true, py::arg("device") = 0, py::arg("init_labels") = py::none());
+          py::arg("check_convergence") = true, py::arg("device") = 0, py::arg("init_labels") = py::none(),
+          py::arg("stacked") = py::none());
 
     m.def("fit_ncut", &fit_ncut,
           "Normalized cut of the affinity kappa(X X^T) as weighted kernel k-means (weights D, "
@@ -470,20 +533,23 @@ PYBIND11_MODULE(_popcorn, m)
           py::arg("algorithm") = "popcorn", py::arg("affinity") = "gaussian", py::arg("gamma") = -1.0,
           py::arg("coef0") = 1.0, py::arg("degree") = 2, py::arg("sigma") = 0.0, py::arg("zscore") = false,
           py::arg("fp16") = false, py::arg("max_iter") = 300, py::arg("tol") = 1e-4,
-          py::arg("check_convergence") = true, py::arg("device") = 0, py::arg("init_labels") = py::none());
+          py::arg("check_convergence") = true, py::arg("device") = 0, py::arg("init_labels") = py::none(),
+          py::arg("stacked") = py::none());
 
     m.def("fit_ncut_dense", &fit_ncut_dense,
           "Normalized cut of a dense symmetric affinity matrix A (float32, n x n).",
           py::arg("A"), py::arg("n_clusters"), py::kw_only(), py::arg("sigma") = 0.0,
           py::arg("max_iter") = 300, py::arg("tol") = 1e-4, py::arg("check_convergence") = true,
-          py::arg("device") = 0, py::arg("init_labels") = py::none());
+          py::arg("device") = 0, py::arg("init_labels") = py::none(),
+          py::arg("stacked") = py::none());
 
     m.def("fit_ncut_sparse", &fit_ncut_sparse,
           "Normalized cut of a sparse symmetric affinity matrix in CSR (indptr int64, indices int32, "
           "values float32).",
           py::arg("indptr"), py::arg("indices"), py::arg("values"), py::arg("n_clusters"), py::kw_only(),
           py::arg("sigma") = 0.0, py::arg("max_iter") = 300, py::arg("tol") = 1e-4,
-          py::arg("check_convergence") = true, py::arg("device") = 0, py::arg("init_labels") = py::none());
+          py::arg("check_convergence") = true, py::arg("device") = 0, py::arg("init_labels") = py::none(),
+          py::arg("stacked") = py::none());
 
     m.def("fit_kmeans", &fit_kmeans,
           "Standard k-means of the rows of X (float32, n x d) from init_centers (k x d). Returns a dict with "

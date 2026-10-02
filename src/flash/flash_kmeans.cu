@@ -221,6 +221,84 @@ __global__ void update_clusters(const cub::KeyValuePair<int, float> * argmin, in
     }
 }
 
+/* Sort keys for the first instance of a group: labels in input order, -1 -> R */
+__global__ void stacked_sort_keys(const int32_t * labels, int32_t * keys, const size_t n, const int32_t R)
+{
+    const size_t a = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    if (a < n) {
+        const int32_t c = labels[a];
+        keys[a] = (c >= 0) ? c : R;
+    }
+}
+
+/* rows(p, g) = row in the group of the cluster of sorted point p in instance
+ * inst[g] (-1: no cluster, or padding); one bit per window of each block */
+__global__ void stacked_rows(const int32_t * labels, const int32_t * perm, const uint32_t * inst,
+                             const uint32_t * koff, const int32_t * lrow, const uint32_t sg, const size_t n,
+                             const int n_pad, int32_t * rows, uint32_t * mask, const int words)
+{
+    const size_t idx = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    if (idx >= static_cast<size_t>(n_pad)*sg) {
+        return;
+    }
+    const size_t p = idx / sg;
+    const uint32_t g = idx % sg;
+    int32_t r = -1;
+    if (p < n) {
+        const uint32_t t = inst[g];
+        const int32_t c = labels[static_cast<size_t>(t)*n + perm[p]];
+        if (c >= 0) {
+            r = lrow[koff[t] + c];
+        }
+    }
+    rows[idx] = r;
+    if (r >= 0) {
+        const int w = r / FLASH_WINDOW;
+        atomicOr(mask + (p / FLASH_B)*words + w / 32, 1u << (w % 32));
+    }
+}
+
+__global__ void window_counts(const uint32_t * mask, const int words, const int n_blocks, int32_t * count)
+{
+    const int b = threadIdx.x + blockIdx.x*blockDim.x;
+    if (b < n_blocks) {
+        int c = 0;
+        for (int w = 0; w < words; ++w) {
+            c += __popc(mask[b*words + w]);
+        }
+        count[b] = c;
+    }
+}
+
+__global__ void window_lists(const uint32_t * mask, const int words, const int n_blocks, const int32_t * wptr,
+                             int32_t * win)
+{
+    const int b = threadIdx.x + blockIdx.x*blockDim.x;
+    if (b < n_blocks) {
+        int pos = wptr[b];
+        for (int w = 0; w < words; ++w) {
+            uint32_t m = mask[b*words + w];
+            while (m != 0) {
+                const int bit = __ffs(m) - 1;
+                win[pos++] = (w*32 + bit)*FLASH_WINDOW;
+                m &= m - 1;
+            }
+        }
+    }
+}
+
+/* F(perm[p], grow[r]) = E(p, r) for the rows r < rg of the group */
+__global__ void stacked_scatter(const float * E, const int32_t * perm, const int32_t * grow, float * F,
+                                const size_t n, const uint32_t rg, const int r_pad, const uint32_t R)
+{
+    const size_t idx = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    if (idx < n*rg) {
+        const size_t p = idx / rg;
+        const uint32_t r = idx % rg;
+        F[static_cast<size_t>(perm[p])*R + grow[r]] = E[p*r_pad + r];
+    }
+}
+
 /* All pairs of blocks i <= j, in items of at most FLASH_PAIRS column blocks */
 std::vector<FlashWorkItem> make_work(const int n_blocks)
 {
@@ -415,6 +493,18 @@ FlashKmeans::FlashKmeans(const size_t _n, const uint32_t _d, const uint32_t _k, 
 FlashKmeans::~FlashKmeans()
 {
     /* No error checks: a destructor must not throw */
+    cudaFree(d_st_rows);
+    cudaFree(d_st_lrow);
+    cudaFree(d_st_grow);
+    cudaFree(d_st_inst);
+    cudaFree(d_st_koff);
+    cudaFree(d_st_mask);
+    cudaFree(d_st_wcount);
+    cudaFree(d_st_wptr);
+    cudaFree(d_st_win);
+    cudaFree(d_st_ones);
+    cudaFree(d_st_E);
+    cudaFree(d_st_temp);
     cudaFree(d_P0);
     cudaFree(d_sqnorms0);
     cudaFree(d_P);
@@ -687,4 +777,108 @@ void FlashKmeans::affinity_sums(float * d_F)
     const size_t count = n*k;
     unsort_rows<<<(count + 255)/256, 256>>>(d_E, d_perm, d_F, n, k, k_pad);
     CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+}
+
+
+std::vector<int64_t> FlashKmeans::stacked_sums(const std::vector<std::vector<uint32_t>>& groups, const uint32_t s,
+                                               const uint32_t R, const int32_t * d_all_labels,
+                                               const uint32_t * h_ks, const uint32_t * h_koff,
+                                               const int32_t * h_row, float * d_F, const bool count_only)
+{
+    if (k < R + 1) {
+        throw std::logic_error("FlashKmeans::stacked_sums needs k >= R + 1");
+    }
+    const int r_pad_max = round_up(R, FLASH_WINDOW);
+    const int windows_max = r_pad_max / FLASH_WINDOW;
+    if (d_st_rows == nullptr) {
+        st_s = s;
+        st_R = R;
+        st_words = (windows_max + 31) / 32;
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_rows, sizeof(int32_t)*n_pad*s));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_lrow, sizeof(int32_t)*R));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_grow, sizeof(int32_t)*R));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_inst, sizeof(uint32_t)*s));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_koff, sizeof(uint32_t)*s));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_mask, sizeof(uint32_t)*n_blocks*st_words));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_wcount, sizeof(int32_t)*(n_blocks + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_wptr, sizeof(int32_t)*(n_blocks + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_win, sizeof(int32_t)*static_cast<size_t>(n_blocks)*windows_max));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_ones, sizeof(float)*r_pad_max));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_E, sizeof(float)*static_cast<size_t>(n_pad)*r_pad_max));
+        fill_value<<<(r_pad_max + 255)/256, 256>>>(d_st_ones, 1.0f, r_pad_max);
+        CHECK_CUDA_ERROR(cudaMemcpy(d_st_koff, h_koff, sizeof(uint32_t)*s, cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cub::DeviceScan::ExclusiveSum(nullptr, st_temp_bytes, d_st_wcount, d_st_wptr,
+                                                       n_blocks + 1));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_st_temp, std::max<size_t>(st_temp_bytes, 1)));
+    } else if (s != st_s || R != st_R) {
+        throw std::logic_error("FlashKmeans::stacked_sums: s and R must not change");
+    }
+    if (static_cast<size_t>(n_pad)*r_pad_max >= static_cast<size_t>(std::numeric_limits<flash_index_t>::max())) {
+        throw std::invalid_argument("FlashKmeans: n*R (total clusters of the stacked runs) must be less than the "
+                                    "index limit (configure with -DPOPCORN_FLASH_INDEX64=ON)");
+    }
+
+    std::vector<int64_t> windows(groups.size(), 0);
+    std::vector<int32_t> lrow(R), grow(R);
+    const unsigned threads = 256;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const std::vector<uint32_t>& G = groups[gi];
+        const uint32_t sg = static_cast<uint32_t>(G.size());
+        if (sg == 0) {
+            continue;
+        }
+        /* Rows of the group: cluster-major among its instances */
+        std::fill(lrow.begin(), lrow.end(), -1);
+        uint32_t kmax = 0;
+        for (const uint32_t t : G) {
+            kmax = std::max(kmax, h_ks[t]);
+        }
+        uint32_t rg = 0;
+        for (uint32_t c = 0; c < kmax; ++c) {
+            for (const uint32_t t : G) {
+                if (c < h_ks[t]) {
+                    lrow[h_koff[t] + c] = static_cast<int32_t>(rg);
+                    grow[rg] = h_row[h_koff[t] + c];
+                    ++rg;
+                }
+            }
+        }
+        const int r_pad = round_up(rg, FLASH_WINDOW);
+        CHECK_CUDA_ERROR(cudaMemcpy(d_st_lrow, lrow.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_st_grow, grow.data(), sizeof(int32_t)*rg, cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_st_inst, G.data(), sizeof(uint32_t)*sg, cudaMemcpyHostToDevice));
+
+        /* Sort the points by the labels of the first instance (from input order) */
+        stacked_sort_keys<<<(n + threads - 1)/threads, threads>>>(d_all_labels + static_cast<size_t>(G[0])*n,
+                                                                  d_labels, n, static_cast<int32_t>(R));
+        iota<<<(n + threads - 1)/threads, threads>>>(d_perm, n);
+        sort_by_labels();
+
+        /* Rows of each sorted point and the windows of each block */
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_st_mask, 0, sizeof(uint32_t)*n_blocks*st_words));
+        const size_t count = static_cast<size_t>(n_pad)*sg;
+        stacked_rows<<<(count + threads - 1)/threads, threads>>>(d_all_labels, d_perm, d_st_inst, d_st_koff,
+                                                                 d_st_lrow, sg, n, n_pad, d_st_rows, d_st_mask,
+                                                                 st_words);
+        window_counts<<<(n_blocks + threads - 1)/threads, threads>>>(d_st_mask, st_words, n_blocks, d_st_wcount);
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_st_wcount + n_blocks, 0, sizeof(int32_t)));
+        size_t b = st_temp_bytes;
+        CHECK_CUDA_ERROR(cub::DeviceScan::ExclusiveSum(d_st_temp, b, d_st_wcount, d_st_wptr, n_blocks + 1));
+        window_lists<<<(n_blocks + threads - 1)/threads, threads>>>(d_st_mask, st_words, n_blocks, d_st_wptr,
+                                                                    d_st_win);
+        int32_t total = 0;
+        CHECK_CUDA_ERROR(cudaMemcpy(&total, d_st_wptr + n_blocks, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        windows[gi] = total;
+        if (count_only) {
+            continue;
+        }
+
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_st_E, 0, sizeof(float)*static_cast<size_t>(n_pad)*r_pad));
+        flash_compute_E_stacked(d_P, precision, d_sqnorms, d_st_rows, static_cast<int>(sg), d_st_ones,
+                                d_st_wptr, d_st_win, d_work, n_work, d_st_E, n_pad, d_pad, r_pad, params);
+        const size_t scount = n*rg;
+        stacked_scatter<<<(scount + threads - 1)/threads, threads>>>(d_st_E, d_perm, d_st_grow, d_F, n, rg, r_pad, R);
+    }
+    CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+    return windows;
 }

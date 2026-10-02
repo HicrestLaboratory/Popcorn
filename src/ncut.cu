@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <cub/cub.cuh>
@@ -150,19 +151,13 @@ class LowRankAffinity : public AffinitySums
 
     void sums(const int32_t *, const int32_t * h_labels, float * d_F) override
     {
-        /* C^T (k x d) = V X: cluster sums of the points */
         V.build(h_labels);
-        cusparseDnMatDescr_t B, C;
-        CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&B, n, d, d, d_X, CUDA_R_32F, CUSPARSE_ORDER_ROW));
-        CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&C, k, d, d, d_CT, CUDA_R_32F, CUSPARSE_ORDER_ROW));
-        spmm(cusparse, V.V, B, C, d_buf, buf_bytes);
-        CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(B));
-        CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(C));
-        /* F (n x k, row-major) = X C: in column-major terms F^T = C^T X^T,
-         * with C^T stored row-major (k x d) = column-major d x k, transposed */
-        const float one = 1.0f, zero = 0.0f;
-        CHECK_CUBLAS_ERROR(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, k, n, d, &one,
-                                       d_CT, d, d_X, d, &zero, d_F, k));
+        product(V.V, d_F);
+    }
+
+    void sums_stacked(const StackedV& S, float * d_F) override
+    {
+        product(S.V, d_F);
     }
 
     void degrees(float * d_deg) override
@@ -189,6 +184,23 @@ class LowRankAffinity : public AffinitySums
     }
 
   private:
+    /* F = X (X^T V^T) for an indicator V with k rows */
+    void product(cusparseSpMatDescr_t Vk, float * d_F)
+    {
+        /* C^T (k x d) = V X: cluster sums of the points */
+        cusparseDnMatDescr_t B, C;
+        CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&B, n, d, d, d_X, CUDA_R_32F, CUSPARSE_ORDER_ROW));
+        CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&C, k, d, d, d_CT, CUDA_R_32F, CUSPARSE_ORDER_ROW));
+        spmm(cusparse, Vk, B, C, d_buf, buf_bytes);
+        CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(B));
+        CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(C));
+        /* F (n x k, row-major) = X C: in column-major terms F^T = C^T X^T,
+         * with C^T stored row-major (k x d) = column-major d x k, transposed */
+        const float one = 1.0f, zero = 0.0f;
+        CHECK_CUBLAS_ERROR(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, k, n, d, &one,
+                                       d_CT, d, d_X, d, &zero, d_F, k));
+    }
+
     const size_t n;
     const uint32_t d, k;
     Indicator V;
@@ -227,12 +239,12 @@ class DenseAffinity : public AffinitySums
          * Kmeans (B row-major, C column-major, CSR_ALG2), which is about 3x
          * faster than ALG_DEFAULT with both column-major on A100. */
         V.build(h_labels);
-        cusparseDnMatDescr_t B, C;
-        CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&B, n, n, n, d_A, CUDA_R_32F, CUSPARSE_ORDER_ROW));
-        CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&C, k, n, k, d_F, CUDA_R_32F, CUSPARSE_ORDER_COL));
-        spmm(cusparse, V.V, B, C, d_buf, buf_bytes, CUSPARSE_SPMM_CSR_ALG2);
-        CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(B));
-        CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(C));
+        product(V.V, d_F);
+    }
+
+    void sums_stacked(const StackedV& S, float * d_F) override
+    {
+        product(S.V, d_F);
     }
 
     void degrees(float * d_deg) override
@@ -254,6 +266,17 @@ class DenseAffinity : public AffinitySums
     }
 
   private:
+    /* F^T (k x n, column-major) = V A for an indicator V with k rows */
+    void product(cusparseSpMatDescr_t Vk, float * d_F)
+    {
+        cusparseDnMatDescr_t B, C;
+        CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&B, n, n, n, d_A, CUDA_R_32F, CUSPARSE_ORDER_ROW));
+        CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&C, k, n, k, d_F, CUDA_R_32F, CUSPARSE_ORDER_COL));
+        spmm(cusparse, Vk, B, C, d_buf, buf_bytes, CUSPARSE_SPMM_CSR_ALG2);
+        CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(B));
+        CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(C));
+    }
+
     const size_t n;
     const uint32_t k;
     float * d_A;
@@ -298,6 +321,11 @@ class SparseAffinity : public AffinitySums
          * (k x n) is F row-major (n x k) */
         V.build(h_labels);
         product->compute(V.V, d_F);
+    }
+
+    void sums_stacked(const StackedV& S, float * d_F) override
+    {
+        product->compute(S.V, d_F);
     }
 
     void degrees(float * d_deg) override
@@ -469,7 +497,19 @@ class SparseLowRankAffinity : public AffinitySums
         /* C^T (k x d) = V P with SpGEMM: cluster sums of the points. C^T
          * column-major (k x d) is C = P^T V^T row-major (d x k). */
         V.build(h_labels);
-        product->compute(V.V, d_C);
+        low_rank_product(V.V, d_F);
+    }
+
+    void sums_stacked(const StackedV& S, float * d_F) override
+    {
+        low_rank_product(S.V, d_F);
+    }
+
+  private:
+    /* F = P (P^T V^T) for an indicator V with k rows */
+    void low_rank_product(cusparseSpMatDescr_t Vk, float * d_F)
+    {
+        product->compute(Vk, d_C);
         /* F (n x k, row-major) = P C with SpMM */
         cusparseDnMatDescr_t B, F;
         CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&B, d, k, k, d_C, CUDA_R_32F, CUSPARSE_ORDER_ROW));
@@ -479,6 +519,7 @@ class SparseLowRankAffinity : public AffinitySums
         CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(F));
     }
 
+  public:
     void degrees(float * d_deg) override
     {
         /* d = P (P^T 1) with two SpMVs */
@@ -566,6 +607,83 @@ class FlashAffinity : public AffinitySums
         km.affinity_sums(d_F);
     }
 
+    /* FlashKKM passes for the instances in V. km has k = R + 1 clusters
+     * (make_points_affinity with k = R + 1; cluster R is for points without a
+     * label, for example in the seed pass). The instances are either in one
+     * group, where each K tile is used for all of them (shared), or each in
+     * its own pass (separate). POPCORN_FLASH_STACKED = shared, separate, or
+     * auto (default): auto takes the smaller cost estimate
+     *   pairs * (alpha d + 2 beta W / n_blocks)
+     * per pass, with W the windows of FLASH_WINDOW rows over all blocks (shared:
+     * counted; separate: n_blocks + k_t / FLASH_WINDOW per instance) and
+     * alpha / beta = POPCORN_FLASH_WINDOW_COST (cost of one window in features
+     * of the first GEMM). POPCORN_FLASH_STACKED_LOG=1 prints the choice. */
+    void sums_stacked(const StackedV& S, float * d_F) override
+    {
+        if (k != S.R + 1) {
+            throw std::logic_error("FlashAffinity::sums_stacked needs k = R + 1");
+        }
+        /* The reference of the matching first (most clusters), then the others */
+        std::vector<uint32_t> inst;
+        uint32_t ref = 0;
+        for (uint32_t t = 1; t < S.s; ++t) {
+            if (S.h_ks[t] > S.h_ks[ref]) {
+                ref = t;
+            }
+        }
+        if (S.h_in_v[ref]) {
+            inst.push_back(ref);
+        }
+        for (uint32_t t = 0; t < S.s; ++t) {
+            if (S.h_in_v[t] && t != ref) {
+                inst.push_back(t);
+            }
+        }
+        if (inst.empty()) {
+            return;
+        }
+        const char * env = getenv("POPCORN_FLASH_STACKED");
+        const std::string mode = (env != nullptr) ? env : "auto";
+        if (mode != "auto" && mode != "shared" && mode != "separate") {
+            throw std::invalid_argument("POPCORN_FLASH_STACKED must be auto, shared, or separate");
+        }
+        bool shared = (mode == "shared");
+        double w_shared = 0.0, w_separate = 0.0;
+        if (mode == "auto" && inst.size() > 1) {
+            const char * wc = getenv("POPCORN_FLASH_WINDOW_COST");
+            const double window_cost = (wc != nullptr) ? atof(wc) : WINDOW_COST;
+            const double nb = km.blocks();
+            const double d_pad = km.padded_features();
+            w_shared = static_cast<double>(km.stacked_sums({inst}, S.s, S.R, S.d_labels, S.h_ks, S.h_koff,
+                                                           S.h_row, d_F, true)[0]);
+            for (const uint32_t t : inst) {
+                w_separate += nb + std::ceil(static_cast<double>(S.h_ks[t]) / FLASH_WINDOW);
+            }
+            const double cost_shared = d_pad + 2.0*window_cost*w_shared/nb;
+            const double cost_separate = inst.size()*d_pad + 2.0*window_cost*w_separate/nb;
+            shared = cost_shared < cost_separate;
+        }
+        std::vector<std::vector<uint32_t>> groups;
+        if (shared || inst.size() == 1) {
+            groups.push_back(inst);
+        } else {
+            for (const uint32_t t : inst) {
+                groups.push_back({t});
+            }
+        }
+        const std::vector<int64_t> w = km.stacked_sums(groups, S.s, S.R, S.d_labels, S.h_ks, S.h_koff, S.h_row,
+                                                       d_F);
+        if (getenv("POPCORN_FLASH_STACKED_LOG") != nullptr) {
+            int64_t total = 0;
+            for (const int64_t x : w) {
+                total += x;
+            }
+            fprintf(stderr, "flash stacked: %zu instances, %s (%zu passes, %lld windows; estimate shared %.0f, "
+                            "separate %.0f windows)\n", inst.size(), groups.size() == 1 ? "shared" : "separate",
+                    groups.size(), static_cast<long long>(total), w_shared, w_separate);
+        }
+    }
+
     void degrees(float * d_deg) override
     {
         /* All points in cluster 0: F(a, 0) = sum_b A(a, b) */
@@ -608,6 +726,13 @@ class FlashAffinity : public AffinitySums
     const uint32_t d, k;
     const Kmeans::Kernel kernel;
     const KernelParams params;
+    /* Cost of one window of FLASH_WINDOW rows (row and transposed parts of
+     * the second GEMM, one block pair) in features of the first GEMM.
+     * Least-squares fit to the shared and separate pass times of 8 data sets
+     * and k (MNIST, acoustic, CIFAR-10, synthetic; k = 10, 100; s = 10; TF32)
+     * on A100-SXM4-80GB: 44.4. */
+    static constexpr double WINDOW_COST = 44.0;
+
     FlashKmeans km;
     float * d_X = nullptr;
 };
@@ -723,25 +848,32 @@ std::vector<int32_t> initial_labels(const int32_t * init_labels, const size_t n,
 std::unique_ptr<AffinitySums> make_points_affinity(const float * X, const size_t n, const uint32_t d,
                                                    const uint32_t k, const Kmeans::Kernel kernel,
                                                    const KernelParams& params, const bool zscore,
-                                                   const bool flash, const FlashPrecision precision)
+                                                   const bool flash, const FlashPrecision precision,
+                                                   const bool low_rank_linear)
 {
-    if (kernel == Kmeans::Kernel::linear) {
+    if (kernel == Kmeans::Kernel::linear && low_rank_linear) {
         return std::make_unique<LowRankAffinity>(X, n, d, k, zscore);
     }
     if (flash) {
         return std::make_unique<FlashAffinity>(X, n, d, k, kernel, params, zscore, precision);
     }
-    /* A = kappa(X X^T), n x n, FP32 */
+    /* A = kappa(X X^T), n x n, stored in FP32. The Gram matrix is FP32
+     * (SGEMM), or FP16 inputs with FP32 accumulation (precision fp16; the
+     * points are rounded to FP16 first, so the norms match). */
     float * d_X = upload_points(X, n, d, zscore);
     float * d_sq;
     float * d_A;
     CHECK_CUDA_ERROR(cudaMalloc(&d_sq, sizeof(float)*n));
     CHECK_CUDA_ERROR(cudaMalloc(&d_A, sizeof(float)*n*n));
-    row_norms(d_X, n, d, d_sq);
     cublasHandle_t cublas;
     CHECK_CUBLAS_ERROR(cublasCreate(&cublas));
-    const float one = 1.0f, zero = 0.0f;
-    CHECK_CUBLAS_ERROR(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, n, d, &one, d_X, d, d_X, d, &zero, d_A, n));
+    if (precision == FlashPrecision::fp16) {
+        gram_fp16(cublas, d_X, n, d, d_A);
+    } else {
+        const float one = 1.0f, zero = 0.0f;
+        CHECK_CUBLAS_ERROR(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, n, d, &one, d_X, d, d_X, d, &zero, d_A, n));
+    }
+    row_norms(d_X, n, d, d_sq);
     CHECK_CUBLAS_ERROR(cublasDestroy(cublas));
     thrust::counting_iterator<size_t> first(0);
     thrust::transform(thrust::device, first, first + n*n, thrust::device_ptr<float>(d_A),

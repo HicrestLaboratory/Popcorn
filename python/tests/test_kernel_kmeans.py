@@ -48,6 +48,29 @@ def test_flash_close_to_reference(digits, digits_z, kernel, kw, fp16):
         assert est.score_ == pytest.approx(score, rel=1e-2)
 
 
+@pytest.mark.parametrize("kernel,kw", KERNELS, ids=[k for k, _ in KERNELS])
+def test_popcorn_fp16_close_to_reference(digits, digits_z, kernel, kw):
+    """Popcorn with fp16: the Gram matrix of the kernel matrix with FP16 inputs
+    and FP32 accumulation (the points are rounded to FP16), as FlashKKM fp16"""
+    k = 10
+    K = kernel_matrix(digits_z, digits_z, kernel, **kw)
+    for iters, max_frac in ((1, 0.01), (5, 0.03)):
+        est = fit(digits, k, kernel, kw, iters, fp16=True)
+        ref, score = ref_kkm(K, k, iters)
+        assert n_differ(est.labels_, ref) <= max_frac * len(ref), f"{iters} iterations"
+        assert est.score_ == pytest.approx(score, rel=1e-2)
+
+
+def test_popcorn_fp16_rounds_inputs(digits, digits_z):
+    """The fp16 kernel matrix equals the FP32 one of the FP16-rounded points"""
+    Xh = digits_z.astype(np.float16).astype(np.float64)
+    K = kernel_matrix(Xh, Xh, "gaussian")
+    est = fit(digits, 10, "gaussian", {}, 5, fp16=True)
+    ref, score = ref_kkm(K, 10, 5)
+    assert n_differ(est.labels_, ref) <= MAX_DIFFER
+    assert est.score_ == pytest.approx(score, rel=1e-3)
+
+
 def test_raw_features_linear(digits):
     """Without z-score"""
     X64 = digits.astype(np.float64)

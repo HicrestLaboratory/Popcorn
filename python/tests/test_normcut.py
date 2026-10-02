@@ -39,6 +39,17 @@ def test_gaussian_flash(digits, digits_z, fp16):
         assert est.ncut_ == pytest.approx(ncut_value(A, np.asarray(est.labels_)), rel=1e-3)
 
 
+def test_gaussian_popcorn_fp16(digits, digits_z):
+    """Stored affinity with an FP16-input Gram matrix: equals the affinity of the FP16-rounded points"""
+    Xh = digits_z.astype(np.float16).astype(np.float64)
+    A = kernel_matrix(Xh, Xh, "gaussian")
+    for iters in (1, 5):
+        est = normcut(digits, "gaussian", iters, zscore=True, fp16=True)
+        ref = ref_ncut(A, 10, 0.0, iters)
+        assert n_differ(est.labels_, ref) <= 0.005 * len(ref)
+        assert est.ncut_ == pytest.approx(ncut_value(A, np.asarray(est.labels_)), rel=1e-3)
+
+
 @pytest.mark.parametrize("k", [10, 50])
 def test_linear_low_rank(digits, k):
     X64 = digits.astype(np.float64)

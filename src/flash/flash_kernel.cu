@@ -183,6 +183,32 @@ void build_onehot16(__half * V, const int32_t * block_clusters, const int base, 
     }
 }
 
+/* Stacked instances (MULTI): point q of the block has s_rows rows of V
+ * (block_rows[q*s_rows + t], -1 for none), in different instances. Sets
+ * V(r - base, q) for the rows r in [base, base + FLASH_WINDOW) and resets the
+ * slots set before (bit mask). FP16: value 1.0. */
+__device__ __forceinline__
+void build_onehot16_multi(__half * V, const int32_t * block_rows, const int s_rows, const int base, const int tid,
+                          uint32_t& mask)
+{
+    if (tid < FLASH_B) {
+        for (int s = 0; s < FLASH_WINDOW; ++s) {
+            if ((mask >> s) & 1u) {
+                V[s*LDV16 + tid] = __float2half(0.0f);
+            }
+        }
+        mask = 0;
+        for (int t = 0; t < s_rows; ++t) {
+            const int r = block_rows[tid*s_rows + t];
+            const int s = r - base;
+            if (r >= 0 && s >= 0 && s < FLASH_WINDOW) {
+                V[s*LDV16 + tid] = __float2half(1.0f);
+                mask |= 1u << s;
+            }
+        }
+    }
+}
+
 /* Round to TF32 (nearest, ties away from zero) with one instruction; the
  * result keeps the float bit layout */
 __device__ __forceinline__
@@ -259,6 +285,31 @@ void build_onehot(VTensor& sV, const int32_t * block_clusters, const float * inv
 }
 
 
+/* TF32 version of build_onehot16_multi: V(r - base, q) = inv_len[r] */
+template <typename VTensor>
+__device__ __forceinline__
+void build_onehot_multi(VTensor& sV, const int32_t * block_rows, const int s_rows, const float * inv_len,
+                        const int base, const int tid, uint32_t& mask)
+{
+    if (tid < FLASH_B) {
+        for (int s = 0; s < FLASH_WINDOW; ++s) {
+            if ((mask >> s) & 1u) {
+                sV(s, tid) = tfloat32_t(0.0f);
+            }
+        }
+        mask = 0;
+        for (int t = 0; t < s_rows; ++t) {
+            const int r = block_rows[tid*s_rows + t];
+            const int s = r - base;
+            if (r >= 0 && s >= 0 && s < FLASH_WINDOW) {
+                sV(s, tid) = tfloat32_t(inv_len[r]);
+                mask |= 1u << s;
+            }
+        }
+    }
+}
+
+
 /* E(row_base + r, c_base + s) += acc(r, s), for s <= c_max - c_base */
 template <typename Acc, typename Coord>
 __device__ __forceinline__
@@ -294,10 +345,16 @@ struct FlashArgs
     int n_pad;
     int d_pad;
     int k_pad;
+    /* MULTI only: rows of V of each sorted point (n_pad x s_rows, -1: none),
+     * and the windows of each block (bases win[wptr[b]] .. win[wptr[b+1]-1]) */
+    const int32_t * rows;
+    int s_rows;
+    const int32_t * wptr;
+    const int32_t * win;
 };
 
 
-template <FlashKernelType T, class Elem, int STAGES, bool CROSS>
+template <FlashKernelType T, class Elem, int STAGES, bool CROSS, bool MULTI>
 __global__ void __launch_bounds__(THREADS, ctas_per_sm<STAGES>())
 flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const float degree)
 {
@@ -330,8 +387,34 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
     const int j = item.j;
     /* Clusters of row block j (symmetric mode only: in cross mode the rows
      * have no clusters) */
-    const int cf_j = CROSS ? 0 : cfirst[j];
-    const int cl_j = CROSS ? 0 : clast[j];
+    const int cf_j = (CROSS || MULTI) ? 0 : cfirst[j];
+    const int cl_j = (CROSS || MULTI) ? 0 : clast[j];
+
+    /* Windows of FLASH_WINDOW clusters (rows of V) of a block: contiguous from
+     * the first cluster of the block (one instance), or a list (MULTI). In
+     * MULTI mode a window has no upper cluster bound (c_max). */
+    const int32_t * __restrict__ rows = args.rows;
+    const int s_rows = args.s_rows;
+    const int32_t * __restrict__ wptr = args.wptr;
+    const int32_t * __restrict__ win = args.win;
+    auto n_windows = [&](const int b, const int cf, const int cl) {
+        if constexpr (MULTI) {
+            return wptr[b + 1] - wptr[b];
+        } else {
+            return (cl - cf) / FLASH_WINDOW + 1;
+        }
+    };
+    auto window = [&](const int b, const int cf, const int w) {
+        if constexpr (MULTI) {
+            return win[wptr[b] + w];
+        } else {
+            return cf + w*FLASH_WINDOW;
+        }
+    };
+    constexpr int NO_MAX = 1 << 30;
+    const int nw_j = CROSS ? 0 : n_windows(j, cf_j, cl_j);
+    const int cm_j = MULTI ? NO_MAX : cl_j;
+    const int32_t * rows_j = MULTI ? rows + static_cast<size_t>(j)*FLASH_B*s_rows : nullptr;
 
     /* Global and shared memory tensors */
     Tensor gA  = make_tensor(make_gmem_ptr(P),
@@ -412,7 +495,7 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
     };
 
     const int k_tiles = d_pad / TK::value;
-    const bool span_j_fits = (cl_j - cf_j) < FLASH_WINDOW;
+    const bool span_j_fits = MULTI ? (nw_j == 1) : ((cl_j - cf_j) < FLASH_WINDOW);
 
     if (tid < FLASH_B) {
         smem.norms_j[tid] = sqnorms_rows[j*FLASH_B + tid];
@@ -423,25 +506,38 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
 
     int slot_i = -1;
     int slot_j = -1;
+    uint32_t mask_i = 0;
+    uint32_t mask_j = 0;
     if constexpr (K16) {
         clear_onehot16(smem.Vi16, tid);
         clear_onehot16(smem.Vj16, tid);
         if (!CROSS && span_j_fits) {
-            build_onehot16(smem.Vj16, clusters + j*FLASH_B, cf_j, tid, slot_j);
+            if constexpr (MULTI) {
+                build_onehot16_multi(smem.Vj16, rows_j, s_rows, window(j, cf_j, 0), tid, mask_j);
+            } else {
+                build_onehot16(smem.Vj16, clusters + j*FLASH_B, cf_j, tid, slot_j);
+            }
         }
     } else {
         clear_onehot(sVi, tid);
         clear_onehot(sVj, tid);
         if (!CROSS && span_j_fits) {
-            build_onehot(sVj, clusters + j*FLASH_B, inv_len, cf_j, tid, slot_j);
+            if constexpr (MULTI) {
+                build_onehot_multi(sVj, rows_j, s_rows, inv_len, window(j, cf_j, 0), tid, mask_j);
+            } else {
+                build_onehot(sVj, clusters + j*FLASH_B, inv_len, cf_j, tid, slot_j);
+            }
         }
     }
 
 
     for (int i = item.i_begin; i < item.i_end; ++i) {
 
-        const int cf_i = cfirst[i];
-        const int cl_i = clast[i];
+        const int cf_i = MULTI ? 0 : cfirst[i];
+        const int cl_i = MULTI ? 0 : clast[i];
+        const int nw_i = n_windows(i, cf_i, cl_i);
+        const int cm_i = MULTI ? NO_MAX : cl_i;
+        const int32_t * rows_i = MULTI ? rows + static_cast<size_t>(i)*FLASH_B*s_rows : nullptr;
 
         if (tid < FLASH_B) {
             smem.norms_i[tid] = sqnorms[i*FLASH_B + tid];
@@ -527,8 +623,13 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
              * fragments (n-atoms n0, n1) of the same rows: (klo, khi) of n0
              * for k = 0..7 and of n1 for k = 8..15. B: V_i(slot g, q of n0)
              * and V_i(slot g, q of n1). */
-            for (int gb = cf_i; gb <= cl_i; gb += FLASH_WINDOW) {
-                build_onehot16(smem.Vi16, clusters + i*FLASH_B, gb, tid, slot_i);
+            for (int w = 0; w < nw_i; ++w) {
+                const int gb = window(i, cf_i, w);
+                if constexpr (MULTI) {
+                    build_onehot16_multi(smem.Vi16, rows_i, s_rows, gb, tid, mask_i);
+                } else {
+                    build_onehot16(smem.Vi16, clusters + i*FLASH_B, gb, tid, slot_i);
+                }
                 __syncthreads();
 
                 float acc_row[MM][4];
@@ -563,13 +664,13 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
                     for (int v = 0; v < 4; ++v) {
                         const int row = r + ((v >= 2) ? 8 : 0);
                         const int c = gb + 2*t + (v & 1);
-                        if (acc_row[mm][v] != 0.0f && c <= cl_i && c < k_pad) {
+                        if (acc_row[mm][v] != 0.0f && c <= cm_i && c < k_pad) {
                             atomicAdd(E + static_cast<size_t>(row)*k_pad + c, acc_row[mm][v]*inv_len[c]);
                         }
                     }
                 }
 
-                if (gb + FLASH_WINDOW <= cl_i) {
+                if (w + 1 < nw_i) {
                     __syncthreads();   // before V_i is rebuilt for the next window
                 }
             }
@@ -580,10 +681,15 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
              * (m = 8..15); the reduction (k) is over points p of block j:
              * rows g (k = 0..7, klo) and g+8 (k = 8..15, khi) of m-atom mm. */
             if (!CROSS && i != j) {
-                for (int tb = cf_j; tb <= cl_j; tb += FLASH_WINDOW) {
+                for (int wj = 0; wj < nw_j; ++wj) {
+                    const int tb = window(j, cf_j, wj);
                     if (!span_j_fits) {
                         __syncthreads();
-                        build_onehot16(smem.Vj16, clusters + j*FLASH_B, tb, tid, slot_j);
+                        if constexpr (MULTI) {
+                            build_onehot16_multi(smem.Vj16, rows_j, s_rows, tb, tid, mask_j);
+                        } else {
+                            build_onehot16(smem.Vj16, clusters + j*FLASH_B, tb, tid, slot_j);
+                        }
                         __syncthreads();
                     }
                     uint32_t bj0[MM];
@@ -615,7 +721,7 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
                         for (int v = 0; v < 4; ++v) {
                             const int q = (v >= 2) ? q1 : q0;
                             const int c = tb + 2*t + (v & 1);
-                            if (acc_t[v] != 0.0f && c <= cl_j && c < k_pad) {
+                            if (acc_t[v] != 0.0f && c <= cm_j && c < k_pad) {
                                 atomicAdd(E + static_cast<size_t>(q)*k_pad + c, acc_t[v]*inv_len[c]);
                             }
                         }
@@ -648,8 +754,13 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
                 const int lane = tid % 32;
                 const int g = lane / 4;
                 const int t = lane % 4;
-                for (int gb = cf_i; gb <= cl_i; gb += FLASH_WINDOW) {
-                    build_onehot(sVi, clusters + i*FLASH_B, inv_len, gb, tid, slot_i);
+                for (int w = 0; w < nw_i; ++w) {
+                    const int gb = window(i, cf_i, w);
+                    if constexpr (MULTI) {
+                        build_onehot_multi(sVi, rows_i, s_rows, inv_len, gb, tid, mask_i);
+                    } else {
+                        build_onehot(sVi, clusters + i*FLASH_B, inv_len, gb, tid, slot_i);
+                    }
                     __syncthreads();
 
                     float acc_row[size<1>(accS)][4];
@@ -685,13 +796,13 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
                         for (int v = 0; v < 4; ++v) {
                             const int row = r + ((v >= 2) ? 8 : 0);
                             const int c = gb + 2*t + (v & 1);
-                            if (acc_row[mm][v] != 0.0f && c <= cl_i && c < k_pad) {
+                            if (acc_row[mm][v] != 0.0f && c <= cm_i && c < k_pad) {
                                 atomicAdd(E + static_cast<size_t>(row)*k_pad + c, acc_row[mm][v]);
                             }
                         }
                     }
 
-                    if (gb + FLASH_WINDOW <= cl_i) {
+                    if (w + 1 < nw_i) {
                         __syncthreads();   // before V_i is rebuilt for the next window
                     }
                 }
@@ -699,13 +810,18 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
 
             /* ---- Transposed part: E_i += K_ij^T V_j (off-diagonal blocks only) ---- */
             if (!CROSS && i != j) {
-                for (int tb = cf_j; tb <= cl_j; tb += FLASH_WINDOW) {
+                for (int wj = 0; wj < nw_j; ++wj) {
+                    const int tb = window(j, cf_j, wj);
                     if (!span_j_fits) {
                         __syncthreads();
-                        build_onehot(sVj, clusters + j*FLASH_B, inv_len, tb, tid, slot_j);
+                        if constexpr (MULTI) {
+                            build_onehot_multi(sVj, rows_j, s_rows, inv_len, tb, tid, mask_j);
+                        } else {
+                            build_onehot(sVj, clusters + j*FLASH_B, inv_len, tb, tid, slot_j);
+                        }
                         __syncthreads();
                     }
-                    chunk_product(tTsA, tTsB, i*FLASH_B, tb, cl_j);
+                    chunk_product(tTsA, tTsB, i*FLASH_B, tb, cm_j);
                 }
             }
         }
@@ -717,11 +833,11 @@ flash_E_kernel(const FlashArgs args, const float gamma, const float coef0, const
 }
 
 
-template <FlashKernelType T, class Elem, int STAGES, bool CROSS>
+template <FlashKernelType T, class Elem, int STAGES, bool CROSS, bool MULTI>
 void launch(const FlashArgs& args, const FlashKernelParams& params, cudaStream_t stream)
 {
     const int smem_bytes = sizeof(SharedStorage<Elem, STAGES>);
-    auto kernel = flash_E_kernel<T, Elem, STAGES, CROSS>;
+    auto kernel = flash_E_kernel<T, Elem, STAGES, CROSS, MULTI>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
 
     kernel<<<args.n_work, THREADS, smem_bytes, stream>>>(args,
@@ -735,22 +851,22 @@ void launch(const FlashArgs& args, const FlashKernelParams& params, cudaStream_t
     }
 }
 
-template <class Elem, int STAGES, bool CROSS>
+template <class Elem, int STAGES, bool CROSS, bool MULTI>
 void launch_type(const FlashArgs& args, const FlashKernelParams& params, cudaStream_t stream)
 {
     switch (params.type)
     {
         case FlashKernelType::linear:
-            launch<FlashKernelType::linear, Elem, STAGES, CROSS>(args, params, stream);
+            launch<FlashKernelType::linear, Elem, STAGES, CROSS, MULTI>(args, params, stream);
             break;
         case FlashKernelType::polynomial:
-            launch<FlashKernelType::polynomial, Elem, STAGES, CROSS>(args, params, stream);
+            launch<FlashKernelType::polynomial, Elem, STAGES, CROSS, MULTI>(args, params, stream);
             break;
         case FlashKernelType::sigmoid:
-            launch<FlashKernelType::sigmoid, Elem, STAGES, CROSS>(args, params, stream);
+            launch<FlashKernelType::sigmoid, Elem, STAGES, CROSS, MULTI>(args, params, stream);
             break;
         case FlashKernelType::gaussian:
-            launch<FlashKernelType::gaussian, Elem, STAGES, CROSS>(args, params, stream);
+            launch<FlashKernelType::gaussian, Elem, STAGES, CROSS, MULTI>(args, params, stream);
             break;
     }
 }
@@ -762,7 +878,7 @@ void launch_type(const FlashArgs& args, const FlashKernelParams& params, cudaStr
  * POPCORN_FLASH_STAGES=2 or 3 forces a variant (for benchmarking). */
 constexpr int THREE_STAGE_MIN_K_TILES = 12;
 
-template <class Elem, bool CROSS>
+template <class Elem, bool CROSS, bool MULTI>
 void launch_precision(const FlashArgs& args, const FlashKernelParams& params, cudaStream_t stream)
 {
     const int k_tiles = args.d_pad / Gemm1<Elem, 2>::TK::value;
@@ -771,20 +887,20 @@ void launch_precision(const FlashArgs& args, const FlashKernelParams& params, cu
         stages = atoi(env);
     }
     if (stages == 3) {
-        launch_type<Elem, 3, CROSS>(args, params, stream);
+        launch_type<Elem, 3, CROSS, MULTI>(args, params, stream);
     } else {
-        launch_type<Elem, 2, CROSS>(args, params, stream);
+        launch_type<Elem, 2, CROSS, MULTI>(args, params, stream);
     }
 }
 
-template <bool CROSS>
+template <bool CROSS, bool MULTI = false>
 void launch_all(const FlashArgs& args, const FlashPrecision precision, const FlashKernelParams& params,
                 cudaStream_t stream)
 {
     if (precision == FlashPrecision::fp16) {
-        launch_precision<half_t, CROSS>(args, params, stream);
+        launch_precision<half_t, CROSS, MULTI>(args, params, stream);
     } else {
-        launch_precision<tfloat32_t, CROSS>(args, params, stream);
+        launch_precision<tfloat32_t, CROSS, MULTI>(args, params, stream);
     }
 }
 
@@ -837,4 +953,29 @@ void flash_compute_E_cross(const void * d_Q,
     const FlashArgs args{d_P, d_sqnorms, d_Q, d_sqnorms_q, m_pad, d_clusters, d_inv_len,
                          d_block_cfirst, d_block_clast, d_work, n_work, d_E, n_pad, d_pad, k_pad};
     launch_all<true>(args, precision, params, stream);
+}
+
+
+void flash_compute_E_stacked(const void * d_P,
+                             const FlashPrecision precision,
+                             const float * d_sqnorms,
+                             const int32_t * d_rows,
+                             const int s_rows,
+                             const float * d_inv_len,
+                             const int32_t * d_wptr,
+                             const int32_t * d_win,
+                             const FlashWorkItem * d_work,
+                             const int n_work,
+                             float * d_E,
+                             const int n_pad,
+                             const int d_pad,
+                             const int r_pad,
+                             const FlashKernelParams params,
+                             cudaStream_t stream)
+{
+    using namespace popcorn_flash;
+    const FlashArgs args{d_P, d_sqnorms, d_P, d_sqnorms, n_pad, nullptr, d_inv_len,
+                         nullptr, nullptr, d_work, n_work, d_E, n_pad, d_pad, r_pad,
+                         d_rows, s_rows, d_wptr, d_win};
+    launch_all<false, true>(args, precision, params, stream);
 }

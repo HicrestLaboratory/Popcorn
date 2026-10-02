@@ -22,10 +22,12 @@ add_library(popcorn
   kernels/distances.cu
   kernels/convergence.cu
   kernels/normalize.cu
+  kernels/gram.cu
   flash/flash_kmeans.cu
   api.cu
   predict.cu
   ncut.cu
+  stacked.cu
   lloyd.cu
   )
 add_library(Popcorn::popcorn ALIAS popcorn)

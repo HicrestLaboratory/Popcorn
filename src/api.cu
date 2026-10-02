@@ -8,6 +8,7 @@
 #include "predict.cuh"
 #include "ncut.cuh"
 #include "lloyd.cuh"
+#include "stacked.cuh"
 #include "cuda_utils.cuh"
 
 namespace popcorn
@@ -67,22 +68,130 @@ double seconds_since(const std::chrono::high_resolution_clock::time_point start)
     return std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - start).count();
 }
 
+/* ---- stacked runs ---- */
+
+bool stacked(const Options& options)
+{
+    return options.n_runs > 1 || !options.k_list.empty() || options.init_seeds || options.force_stacked;
+}
+
+/* k of each run; checks the sizes */
+std::vector<uint32_t> stacked_ks(const size_t n, const uint32_t k, const Options& options)
+{
+    if (options.n_runs == 0) {
+        throw std::invalid_argument("n_runs must be at least 1");
+    }
+    std::vector<uint32_t> ks;
+    if (!options.k_list.empty()) {
+        if (options.n_runs != 1) {
+            throw std::invalid_argument("n_runs must be 1 with a list of n_clusters (each k runs once)");
+        }
+        if (k != 0) {
+            throw std::invalid_argument("with k_list, the n_clusters argument must be 0");
+        }
+        ks = options.k_list;
+    } else {
+        ks.assign(options.n_runs, k);
+    }
+    for (const uint32_t kt : ks) {
+        check_sizes(n, kt, options);
+    }
+    return ks;
+}
+
+StackedInit stacked_init(const size_t n, const std::vector<uint32_t>& ks, const Options& options)
+{
+    StackedInit init;
+    if (!options.seed_points.empty()) {
+        if (!options.init_labels.empty()) {
+            throw std::invalid_argument("give either init_labels or seed_points");
+        }
+        size_t pos = 0;
+        for (const uint32_t kt : ks) {
+            if (pos + kt > options.seed_points.size()) {
+                throw std::invalid_argument("seed_points must have n_clusters values per run");
+            }
+            init.seeds.emplace_back(options.seed_points.begin() + pos, options.seed_points.begin() + pos + kt);
+            pos += kt;
+        }
+        if (pos != options.seed_points.size()) {
+            throw std::invalid_argument("seed_points must have n_clusters values per run");
+        }
+    } else if (options.init_labels.empty()) {
+        init.seeds = random_seed_points(n, ks, options.seed);
+    } else {
+        if (options.init_labels.size() != n*ks.size()) {
+            throw std::invalid_argument("init_labels must have n values per run");
+        }
+        init.labels = options.init_labels;
+    }
+    return init;
+}
+
+StackedOptions stacked_options(const Options& options, const bool ncut)
+{
+    StackedOptions o;
+    o.ncut = ncut;
+    o.sigma = options.sigma;
+    o.max_iter = options.max_iter;
+    o.tol = options.tol;
+    o.check_converged = options.check_converged;
+    o.match = options.match_clusters;
+    return o;
+}
+
+/* Runs the stacked iterations on an affinity made by make(k) and fills the
+ * result. make gets the number of rows of V. */
+template <class Make>
+Result stacked_result(const size_t n, const uint32_t k, const Options& options, const bool ncut, Make make)
+{
+    const std::vector<uint32_t> ks = stacked_ks(n, k, options);
+    const StackedLayout layout = make_stacked_layout(ks);
+    const StackedInit init = stacked_init(n, ks, options);
+    Result result;
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    std::unique_ptr<AffinitySums> affinity = make(layout.R);
+    result.init_seconds = seconds_since(t0);
+    const auto t1 = std::chrono::high_resolution_clock::now();
+    std::vector<StackedRunResult> runs = run_stacked(*affinity, n, layout, init, stacked_options(options, ncut));
+    result.run_seconds = seconds_since(t1);
+    result.run_k = ks;
+    for (StackedRunResult& r : runs) {
+        result.run_labels.emplace_back(r.labels.begin(), r.labels.end());
+        result.run_score.push_back(r.score);
+        result.run_ncut.push_back(r.ncut);
+        result.run_n_iter.push_back(r.n_iter);
+    }
+    if (options.k_list.empty()) {
+        uint32_t best = 0;
+        for (uint32_t t = 1; t < runs.size(); ++t) {
+            if (runs[t].score < runs[best].score) {
+                best = t;
+            }
+        }
+        result.best_run = best;
+        result.labels = result.run_labels[best];
+        result.score = runs[best].score;
+        result.ncut = runs[best].ncut;
+        result.n_iter = runs[best].n_iter;
+    }
+    return result;
+}
+
 }
 
 
 Result fit(const float * points, const size_t n, const uint32_t d, const uint32_t k, const Options& options)
 {
-    check_sizes(n, k, options);
+    if (!stacked(options)) {
+        check_sizes(n, k, options);
+    }
     if (d == 0) {
         throw std::invalid_argument("points must have at least one feature");
     }
     if (options.algorithm != "popcorn" && options.algorithm != "flash") {
         throw std::invalid_argument("unknown algorithm: " + options.algorithm + " (use popcorn or flash)");
     }
-    if (options.fp16 && options.algorithm != "flash") {
-        throw std::invalid_argument("fp16 needs algorithm = flash");
-    }
-
     CHECK_CUDA_ERROR(cudaSetDevice(options.device));
     cudaDeviceProp props;
     CHECK_CUDA_ERROR(cudaGetDeviceProperties(&props, options.device));
@@ -90,6 +199,19 @@ Result fit(const float * points, const size_t n, const uint32_t d, const uint32_
     const Kmeans::Kernel kernel = kernel_from_string(options.kernel);
     const float gamma = (options.gamma >= 0.0f) ? options.gamma
                       : (kernel == Kmeans::Kernel::gaussian ? 1.0f / static_cast<float>(d) : 1.0f);
+
+    if (stacked(options)) {
+        KernelParams params;
+        params.gamma = gamma;
+        params.coef0 = options.coef0;
+        params.degree = options.degree;
+        const bool flash = options.algorithm == "flash";
+        /* Dense kernel matrix (popcorn) or FlashKKM, also for the linear kernel */
+        return stacked_result(n, k, options, false, [&](const uint32_t R) {
+            return make_points_affinity(points, n, d, flash ? R + 1 : R, kernel, params, options.zscore, flash,
+                                        options.fp16 ? FlashPrecision::fp16 : FlashPrecision::tf32, false);
+        });
+    }
 
     Result result;
     const auto t0 = std::chrono::high_resolution_clock::now();
@@ -115,7 +237,7 @@ Result fit(const float * points, const size_t n, const uint32_t d, const uint32_
         params.gamma = gamma;
         params.coef0 = options.coef0;
         params.degree = options.degree;
-        Kmeans km(n, d, k, options.tol, points, &props, kernel, params, options.zscore);
+        Kmeans km(n, d, k, options.tol, points, &props, kernel, params, options.zscore, options.fp16);
         if (const int32_t * init = init_labels(n, options)) {
             km.set_initial_labels(init);
         }
@@ -132,12 +254,19 @@ Result fit(const float * points, const size_t n, const uint32_t d, const uint32_
 
 Result fit_precomputed(const float * kernel_matrix, const size_t n, const uint32_t k, const Options& options)
 {
-    check_sizes(n, k, options);
+    if (!stacked(options)) {
+        check_sizes(n, k, options);
+    }
     if (options.algorithm != "popcorn") {
         throw std::invalid_argument("a precomputed kernel needs algorithm = popcorn");
     }
 
     CHECK_CUDA_ERROR(cudaSetDevice(options.device));
+    if (stacked(options)) {
+        return stacked_result(n, k, options, false, [&](const uint32_t R) {
+            return make_dense_affinity(kernel_matrix, n, R);
+        });
+    }
     cudaDeviceProp props;
     CHECK_CUDA_ERROR(cudaGetDeviceProperties(&props, options.device));
 
@@ -301,7 +430,9 @@ KernelParams sparse_points_setup(const int64_t * indptr, const int32_t * indices
 
 void check_ncut_options(const size_t n, const uint32_t k, const Options& options)
 {
-    check_sizes(n, k, options);
+    if (!stacked(options)) {
+        check_sizes(n, k, options);
+    }
     if (!(options.sigma >= 0.0f)) {
         throw std::invalid_argument("sigma must be >= 0");
     }
@@ -320,9 +451,7 @@ Result fit_ncut(const float * points, const size_t n, const uint32_t d, const ui
     if (options.algorithm != "popcorn" && options.algorithm != "flash") {
         throw std::invalid_argument("unknown algorithm: " + options.algorithm + " (use popcorn or flash)");
     }
-    if (options.fp16 && options.algorithm != "flash") {
-        throw std::invalid_argument("fp16 needs algorithm = flash");
-    }
+    /* fp16 is not used by the linear affinity (low rank, no Gram matrix), as before for flash */
     const Kmeans::Kernel kernel = kernel_from_string(options.kernel);
     KernelParams params;
     params.gamma = (options.gamma >= 0.0f) ? options.gamma
@@ -330,10 +459,19 @@ Result fit_ncut(const float * points, const size_t n, const uint32_t d, const ui
     params.coef0 = options.coef0;
     params.degree = options.degree;
 
+    const bool flash = options.algorithm == "flash";
+    const FlashPrecision precision = options.fp16 ? FlashPrecision::fp16 : FlashPrecision::tf32;
+    if (stacked(options)) {
+        /* FlashAffinity needs one extra cluster (linear always uses the low-rank product) */
+        const bool flash_affinity = flash && kernel != Kmeans::Kernel::linear;
+        return stacked_result(n, k, options, true, [&](const uint32_t R) {
+            return make_points_affinity(points, n, d, flash_affinity ? R + 1 : R, kernel, params, options.zscore,
+                                        flash, precision);
+        });
+    }
     const auto t0 = std::chrono::high_resolution_clock::now();
     std::unique_ptr<AffinitySums> affinity =
-        make_points_affinity(points, n, d, k, kernel, params, options.zscore, options.algorithm == "flash",
-                             options.fp16 ? FlashPrecision::fp16 : FlashPrecision::tf32);
+        make_points_affinity(points, n, d, k, kernel, params, options.zscore, flash, precision);
     return ncut_result(*affinity, n, k, options, seconds_since(t0));
 }
 
@@ -341,6 +479,11 @@ Result fit_ncut(const float * points, const size_t n, const uint32_t d, const ui
 Result fit_ncut_dense(const float * affinity_matrix, const size_t n, const uint32_t k, const Options& options)
 {
     check_ncut_options(n, k, options);
+    if (stacked(options)) {
+        return stacked_result(n, k, options, true, [&](const uint32_t R) {
+            return make_dense_affinity(affinity_matrix, n, R);
+        });
+    }
     const auto t0 = std::chrono::high_resolution_clock::now();
     std::unique_ptr<AffinitySums> affinity = make_dense_affinity(affinity_matrix, n, k);
     return ncut_result(*affinity, n, k, options, seconds_since(t0));
@@ -352,6 +495,11 @@ Result fit_ncut_sparse(const int64_t * indptr, const int32_t * indices, const fl
 {
     check_ncut_options(n, k, options);
     check_csr(indptr, indices, n, n);
+    if (stacked(options)) {
+        return stacked_result(n, k, options, true, [&](const uint32_t R) {
+            return make_sparse_affinity(indptr, indices, values, n, R);
+        });
+    }
     const auto t0 = std::chrono::high_resolution_clock::now();
     std::unique_ptr<AffinitySums> affinity = make_sparse_affinity(indptr, indices, values, n, k);
     return ncut_result(*affinity, n, k, options, seconds_since(t0));
@@ -361,12 +509,19 @@ Result fit_ncut_sparse(const int64_t * indptr, const int32_t * indices, const fl
 Result fit_precomputed_sparse(const int64_t * indptr, const int32_t * indices, const float * values,
                               const size_t n, const uint32_t k, const Options& options)
 {
-    check_sizes(n, k, options);
+    if (!stacked(options)) {
+        check_sizes(n, k, options);
+    }
     if (options.algorithm != "popcorn") {
         throw std::invalid_argument("a precomputed kernel needs algorithm = popcorn");
     }
     check_csr(indptr, indices, n, n);
     CHECK_CUDA_ERROR(cudaSetDevice(options.device));
+    if (stacked(options)) {
+        return stacked_result(n, k, options, false, [&](const uint32_t R) {
+            return make_sparse_affinity(indptr, indices, values, n, R);
+        });
+    }
 
     const auto t0 = std::chrono::high_resolution_clock::now();
     std::unique_ptr<AffinitySums> kernel = make_sparse_affinity(indptr, indices, values, n, k);
@@ -387,10 +542,17 @@ Result fit_precomputed_sparse(const int64_t * indptr, const int32_t * indices, c
 Result fit_sparse(const int64_t * indptr, const int32_t * indices, const float * values, const size_t n,
                   const uint32_t d, const uint32_t k, const Options& options)
 {
-    check_sizes(n, k, options);
+    if (!stacked(options)) {
+        check_sizes(n, k, options);
+    }
     Kmeans::Kernel kernel;
     const KernelParams params = sparse_points_setup(indptr, indices, n, d, options, kernel);
     CHECK_CUDA_ERROR(cudaSetDevice(options.device));
+    if (stacked(options)) {
+        return stacked_result(n, k, options, false, [&](const uint32_t R) {
+            return make_sparse_points_affinity(indptr, indices, values, n, d, R, kernel, params, false);
+        });
+    }
 
     const auto t0 = std::chrono::high_resolution_clock::now();
     std::unique_ptr<AffinitySums> K = make_sparse_points_affinity(indptr, indices, values, n, d, k, kernel, params,
@@ -414,6 +576,11 @@ Result fit_ncut_sparse_points(const int64_t * indptr, const int32_t * indices, c
     check_ncut_options(n, k, options);
     Kmeans::Kernel kernel;
     const KernelParams params = sparse_points_setup(indptr, indices, n, d, options, kernel);
+    if (stacked(options)) {
+        return stacked_result(n, k, options, true, [&](const uint32_t R) {
+            return make_sparse_points_affinity(indptr, indices, values, n, d, R, kernel, params, true);
+        });
+    }
     const auto t0 = std::chrono::high_resolution_clock::now();
     std::unique_ptr<AffinitySums> affinity =
         make_sparse_points_affinity(indptr, indices, values, n, d, k, kernel, params, true);

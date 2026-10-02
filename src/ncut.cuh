@@ -17,8 +17,26 @@
 #include <memory>
 #include <vector>
 
+#include <cusparse.h>
+
 #include "kmeans.cuh"
 #include "flash/flash_kernel.cuh"
+
+/* Stacked 0/1 cluster indicator of s k-means instances (stacked.cuh) */
+struct StackedV
+{
+    cusparseSpMatDescr_t V;      // R x n CSR, values 1
+    int64_t nnz;
+    uint32_t R;
+    uint32_t s;
+    size_t n;
+    const int32_t * d_labels;    // s x n, instance-major, in input order; -1: point not in V
+    const int32_t * d_row;       // virtual index koff[t] + c -> row of V
+    const uint32_t * h_ks;       // k_t
+    const uint32_t * h_koff;     // sum_{u < t} k_u
+    const int32_t * h_row;       // as d_row
+    const char * h_in_v;         // instance t has rows in V
+};
 
 /* A symmetric matrix (an affinity A, or a kernel matrix K), used only through
  * these operations (device arrays) */
@@ -33,15 +51,23 @@ class AffinitySums
     virtual void degrees(float * d_deg) = 0;
     /* A(a, a) */
     virtual void diagonal(float * d_diag) = 0;
+    /* F = A V^T for the stacked indicator: n x R row-major, overwritten. Only
+     * the columns of the rows of the instances in V must be set. The object
+     * must have been created with k = R. */
+    virtual void sums_stacked(const StackedV& V, float * d_F) = 0;
 };
 
 /* A = kappa(X X^T) from points (row-major n x d, host; z-score normalized if
- * zscore). linear: low rank, F = X (X^T V^T), O(n d k) per iteration, A never
- * formed. Other kernels: flash = false stores A (4 n^2 bytes, FP32 cuBLAS)
+ * zscore). linear with low_rank_linear: low rank, F = X (X^T V^T), O(n d k)
+ * per iteration, A never formed (low_rank_linear = false: linear is handled
+ * like the other kernels). Other kernels: flash = false stores A (4 n^2 bytes,
+ * FP32; the Gram matrix in FP32, or with FP16 inputs and FP32 accumulation if
+ * precision is fp16)
  * and uses cuSPARSE SpMM; flash = true uses FlashKKM (A never stored). */
 std::unique_ptr<AffinitySums> make_points_affinity(const float * X, size_t n, uint32_t d, uint32_t k,
                                                    Kmeans::Kernel kernel, const KernelParams& params,
-                                                   bool zscore, bool flash, FlashPrecision precision);
+                                                   bool zscore, bool flash, FlashPrecision precision,
+                                                   bool low_rank_linear = true);
 
 /* Dense symmetric n x n affinity (row-major, host), stored on the GPU */
 std::unique_ptr<AffinitySums> make_dense_affinity(const float * A, size_t n, uint32_t k);

@@ -109,6 +109,22 @@ km.predict(X_new, algorithm="popcorn")     # cross kernel matrix in chunks, FP32
 km.predict(X_new, algorithm="flash")       # FlashKKM cross mode, cross kernel not stored
 ```
 
+### Several runs at once
+
+Several runs with different starts, or with different numbers of clusters, share one kernel matrix (or one FlashKKM pass), and each iteration computes the cluster sums of all runs with one product. See [docs/API.md](docs/API.md#stacked-runs-n_runs-and-lists-of-k).
+
+```python
+# 10 runs from random seed points; the run with the lowest score is kept
+km = popcorn.KernelKMeans(n_clusters=10, kernel="gaussian", zscore=True).fit(X, n_runs=10)
+km.labels_, km.score_, km.best_run_
+km.run_labels_, km.run_scores_           # all runs
+
+# One run for each number of clusters
+km = popcorn.KernelKMeans(n_clusters=[5, 10, 20], kernel="gaussian", zscore=True).fit(X)
+km.labels_.shape                         # (3, n)
+km.score_                                # one score per value of k
+```
+
 ### Precomputed kernel matrices
 
 ```python

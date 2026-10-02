@@ -102,7 +102,8 @@ Kmeans::Kmeans (const size_t _n, const uint32_t _d, const uint32_t _k,
                 const DATA_TYPE * _h_points, cudaDeviceProp* _deviceProps,
                 const Kernel _kernel,
                 const KernelParams _params,
-                const bool _zscore)
+                const bool _zscore,
+                const bool _fp16)
                 : n(_n), d(_d), k(_k), tol(_tol),
                 POINTS_BYTES(_n * _d * sizeof(DATA_TYPE)),
                 CENTROIDS_BYTES(_k * _d * sizeof(DATA_TYPE)),
@@ -147,27 +148,33 @@ Kmeans::Kmeans (const size_t _n, const uint32_t _d, const uint32_t _k,
     CHECK_CUDA_ERROR(cudaMalloc(&d_B, sizeof(DATA_TYPE)*n*n)); //TODO: Make this symmetric
     CHECK_CUDA_ERROR(cudaMalloc(&d_clusters, n * sizeof(int32_t)));
 
-    /* Init B */
-
+    /* Init B: G = X X^T (FP32 GEMM or SYRK, or FP16 inputs with FP32
+     * accumulation), then kappa in place */
+    auto init_B = [&](const auto& kernel_fn) {
+        if (_fp16) {
+            gram_fp16(cublasHandle, d_points, n, d, d_B);
+            kernel_fn.function(n, d, d_B);
+            CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+        } else {
+            init_kernel_mtx(cublasHandle, deviceProps, n, k, d, d_points, d_B, kernel_fn);
+        }
+    };
     switch(_kernel)
     {
         case Kernel::linear:
-            init_kernel_mtx(cublasHandle, deviceProps, n, k, d, d_points, d_B, LinearKernel{});
+            init_B(LinearKernel{});
             break;
 
         case Kernel::polynomial:
-            init_kernel_mtx(cublasHandle, deviceProps, n, k, d, d_points, d_B,
-                            PolynomialKernel{_params.gamma, _params.coef0, _params.degree});
+            init_B(PolynomialKernel{_params.gamma, _params.coef0, _params.degree});
             break;
 
         case Kernel::sigmoid:
-            init_kernel_mtx(cublasHandle, deviceProps, n, k, d, d_points, d_B,
-                            SigmoidKernel{_params.gamma, _params.coef0});
+            init_B(SigmoidKernel{_params.gamma, _params.coef0});
             break;
 
         case Kernel::gaussian:
-            init_kernel_mtx(cublasHandle, deviceProps, n, k, d, d_points, d_B,
-                            GaussianKernel{_params.gamma});
+            init_B(GaussianKernel{_params.gamma});
             break;
     }
 

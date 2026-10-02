@@ -73,6 +73,8 @@ CXX=g++-13 CUDAHOSTCXX=g++-13 ./scripts/build.sh
 
 Popcorn first computes the Gram matrix G = X Xᵀ. It uses cuBLAS GEMM if n/d > 100 (`GEMM_THRESHOLD` in `src/include/common.h`) and SYRK otherwise. Then it applies κ to each entry. With `precomputed`, Popcorn copies the given matrix to the GPU instead. The copy is part of the init time. For the Gaussian kernel it uses ‖xᵢ − xⱼ‖² = Gᵢᵢ + Gⱼⱼ − 2Gᵢⱼ.
 
+**FP16 Gram matrix (`fp16`).** With `fp16=True`, Popcorn computes G = X Xᵀ with FP16 inputs and FP32 accumulation (`cublasGemmEx`, tensor cores) instead of FP32 GEMM or SYRK. The points are first rounded to FP16 on the GPU (after the z-score), and the norms for the Gaussian kernel come from the same rounded values; the kernel matrix is then stored in FP32 as before. So K is the FP32 kernel matrix of the FP16-rounded points (10-bit mantissa, as FlashKKM FP16). It needs |x| ≤ 65504 and changes only the init time. It applies to dense points (kernel k-means, normalized cut with a stored affinity, and stacked runs); not to sparse points, precomputed matrices, the linear normalized cut (low rank, no Gram matrix: `fp16` has no effect there), or `predict` with `algorithm="popcorn"` (FP32).
+
 **Z-score normalization (`zscore`).** Popcorn changes each feature j to (x_ij − mean_j) / std_j, where std_j is the population standard deviation (the same as sklearn's `StandardScaler`). A constant feature becomes 0. Popcorn normalizes the copy of the points on the GPU, before it computes the kernel matrix. The time is part of the init time.
 
 ## Objective score
@@ -99,7 +101,7 @@ The public header is `src/popcorn_api.hpp` (namespace `popcorn`). It has no CUDA
 | `fit_kmeans`, `fit_kmeans_sparse` | standard (Lloyd) k-means, dense or sparse points |
 | `cluster_norms`, `predict` | prediction for new points |
 
-`popcorn::Options` holds the algorithm, kernel and its parameters, `zscore`, `fp16`, `max_iter`, `tol`, `check_converged`, `device`, `sigma`, and `init_labels`. The kernel k-means functions return `popcorn::Result` (labels, score, iterations, `init_seconds`, `run_seconds`, and `ncut` for `fit_ncut*`). The k-means functions return `popcorn::KMeansResult`. The comments in the header give the details of each function.
+`popcorn::Options` holds the algorithm, kernel and its parameters, `zscore`, `fp16`, `max_iter`, `tol`, `check_converged`, `device`, `sigma`, `init_labels`, and the options of [stacked runs](#stacked-runs-n_runs-and-lists-of-k) (`n_runs`, `k_list`, `init_seeds`, `seed`, `seed_points`, `match_clusters`). The kernel k-means functions return `popcorn::Result` (labels, score, iterations, `init_seconds`, `run_seconds`, and `ncut` for `fit_ncut*`). The k-means functions return `popcorn::KMeansResult`. The comments in the header give the details of each function.
 
 ```cpp
 #include "popcorn_api.hpp"
@@ -110,7 +112,7 @@ opt.algorithm = "flash";
 popcorn::Result r = popcorn::fit(points, n, d, k, opt);   // r.labels, r.score, r.n_iter
 ```
 
-**Initialization.** Without `init_labels`, point i starts in cluster i mod k, so every run starts from the same clusters.
+**Initialization.** Without `init_labels`, point i starts in cluster i mod k, so every run starts from the same clusters. Stacked runs start from random seed points unless `init_labels` is given.
 
 ## Python
 
@@ -137,7 +139,9 @@ km.predict(X_new)                         # clusters of new points (int32)
 km.predict(X_new, algorithm="popcorn")    # choose the method
 ```
 
-`KernelKMeans(n_clusters=8, *, kernel="gaussian", gamma=None, coef0=1.0, degree=2, algorithm="popcorn", fp16=False, zscore=False, max_iter=300, tol=1e-4, check_convergence=True, device=0, init="mod", random_state=None)`
+`KernelKMeans(n_clusters=8, *, kernel="gaussian", gamma=None, coef0=1.0, degree=2, algorithm="popcorn", fp16=False, zscore=False, max_iter=300, tol=1e-4, check_convergence=True, device=0, init="auto", random_state=None)`
+
+`n_clusters` can also be a list (one run per value), and `fit(X, n_runs=s)` runs s instances: see [Stacked runs](#stacked-runs-n_runs-and-lists-of-k).
 
 - The parameters are those of [Kernel functions](#kernel-functions). `gamma=None` means 1/d for the Gaussian kernel and 1 otherwise.
 - `kernel="precomputed"`: `fit` takes a symmetric n×n kernel matrix (algorithm `popcorn` only).
@@ -152,14 +156,15 @@ km.predict(X_new, algorithm="popcorn")    # choose the method
   - PPᵀ uses cuSPARSE `CUSPARSE_SPGEMM_ALG1`. If ALG1 reports insufficient resources (common for TF-IDF data, which has many intermediate products), it uses `CUSPARSE_SPGEMM_ALG3` with chunk fractions 0.05, 0.01, and 0.002 until one fits. The per-iteration products V·K and V·P use ALG1. `POPCORN_SPGEMM_ALG=1|2|3` (and `POPCORN_SPGEMM_CHUNK` for ALG3) forces one algorithm for every SpGEMM, for benchmarking (`scripts/bench_spgemm.py`).
   - PPᵀ needs nnz < 2³¹. PPᵀ can be much denser than P: for 1% random density with n = 3000, d = 2000, PPᵀ has 18% nonzeros.
   - `predict` is not available after a fit with sparse points.
-- `init="mod"` (default) puts point i in cluster i mod k. `init="random"` draws each initial label uniformly (seed `random_state`). An array of n labels in [0, k) gives the initial clusters, for example the result of another method to refine. All algorithms and inputs support it; the C++ field is `Options::init_labels`.
-- `fit(X)` returns the estimator; `fit_predict(X)` returns `labels_`.
-- `predict(X, algorithm=None, fp16=None)` gives each new point the cluster with the nearest centroid in the kernel feature space: argmin_c −2·(1/|c|)·Σ_{p∈c} κ(x, p) + (1/|c|²)·Σ_{p,q∈c} κ(p, q), over the training points p of the fit. The kernel options and the z-score statistics of the fit are used.
+- `init="mod"` puts point i in cluster i mod k. `init="random"` draws each initial label uniformly (seed `random_state`). `init="seeds"` chooses k distinct random points (seed `random_state`) and puts each point in the cluster of the nearest seed in the kernel feature space (one extra pass). An array of n labels in [0, k) gives the initial clusters, for example the result of another method to refine; for stacked runs, an array with one row of n labels per run. `init="auto"` (default) is `"seeds"` for stacked runs and `"mod"` otherwise. All algorithms and inputs support it; the C++ fields are `Options::init_labels` and `Options::seed_points`.
+- `fit(X, n_runs=1)` returns the estimator; `fit_predict(X, n_runs=1)` returns `labels_`.
+- `predict(X, algorithm=None, fp16=None, n_clusters=None)` gives each new point the cluster with the nearest centroid in the kernel feature space: argmin_c −2·(1/|c|)·Σ_{p∈c} κ(x, p) + (1/|c|²)·Σ_{p,q∈c} κ(p, q), over the training points p of the fit. The kernel options and the z-score statistics of the fit are used.
   - `algorithm="popcorn"`: computes the cross kernel matrix κ(X, X_fit) in row chunks of at most 1 GB (FP32 cuBLAS GEMM) and multiplies it with the cluster matrix (cuSPARSE SpMM).
   - `algorithm="flash"`: FlashKKM cross mode; the cross kernel is never stored (TF32, or FP16 with `fp16=True`).
   - `None` uses the algorithm of the fit (and its `fp16` setting for `"flash"`). Any fit can be used with either method.
   - The first call for a method also computes the cluster norms (1/|c|²)·Σ κ(p, q) of the fit, which costs about one k-means iteration over the training points; later calls reuse them.
   - `fit` keeps a float32 copy of the training points for `predict`. `predict` is not available for `kernel="precomputed"`.
+  - After a fit with a list of `n_clusters`, `n_clusters` selects the clustering.
 - The input is converted to a C-contiguous float32 array (a copy if needed) and copied to the GPU.
 - Invalid arguments raise `ValueError`; CUDA errors raise `RuntimeError`.
 - The Python module does not print timing output.
@@ -183,7 +188,7 @@ import scipy.sparse
 nc = popcorn.KernelKMeansNormCut(n_clusters=10, affinity="precomputed").fit(graph)   # dense or sparse A
 ```
 
-`KernelKMeansNormCut(n_clusters=8, *, affinity="gaussian", gamma=None, coef0=1.0, degree=2, sigma=0.0, algorithm="popcorn", fp16=False, zscore=False, max_iter=300, tol=1e-4, check_convergence=True, device=0, init="mod", random_state=None)`
+`KernelKMeansNormCut(n_clusters=8, *, affinity="gaussian", gamma=None, coef0=1.0, degree=2, sigma=0.0, algorithm="popcorn", fp16=False, zscore=False, max_iter=300, tol=1e-4, check_convergence=True, device=0, init="auto", random_state=None)`
 
 | Affinity | How F is computed | GPU memory |
 |---|---|---|
@@ -201,8 +206,35 @@ nc = popcorn.KernelKMeansNormCut(n_clusters=10, affinity="precomputed").fit(grap
 - **`score_`:** the weighted kernel k-means objective of `labels_`, Σ_a (σ + A(a, a)/d_a) − σ·k′ − Σ_c G_c/s_c, where k′ is the number of non-empty clusters. Both are computed exactly in one extra pass after the last iteration.
 - **Timing:** `run_time_` includes one pass for the degrees and one for the final objective.
 - **Convergence test:** it compares the objective, with the centroids of the previous iteration, between iterations, as in `KernelKMeans`.
-- **Start:** `init` and `random_state`, as in `KernelKMeans` (default: point i in cluster i mod k).
+- **Start:** `init` and `random_state`, as in `KernelKMeans` (default for one run: point i in cluster i mod k). For `init="seeds"`, the distance to a seed is the weighted distance in the feature space of K.
+- **Stacked runs:** `fit(X, n_runs=s)` and a list of `n_clusters`, as in `KernelKMeans`. With `n_runs > 1` the run with the lowest `score_` is kept; `ncut_` is that run's cut, and `run_ncuts_` has the cut of every run.
 - **Not included:** `predict`, and arbitrary per-point weights.
+
+## Stacked runs (`n_runs` and lists of k)
+
+Kernel k-means and normalized cut can run several instances on the same data at the same time:
+
+```python
+km = popcorn.KernelKMeans(n_clusters=10, kernel="gaussian", zscore=True).fit(X, n_runs=10)
+km.labels_, km.score_, km.best_run_      # the run with the lowest score
+km.run_labels_, km.run_scores_, km.run_n_iter_   # all runs (shape (10, n), (10,), (10,))
+
+km = popcorn.KernelKMeans(n_clusters=[5, 10, 20, 40], kernel="gaussian", zscore=True).fit(X)
+km.labels_          # shape (4, n): one clustering per value of k
+km.score_, km.n_iter_, km.n_clusters_     # one entry per value of k
+km.predict(X_new, n_clusters=20)
+```
+
+- **Two modes.** `fit(X, n_runs=s)`: s instances with the same k and different starts; `labels_`, `score_`, `n_iter_` (and `ncut_`) are those of the run with the lowest score (`best_run_`). `n_clusters=[k₁, k₂, …]`: one instance per value, each run once (`n_runs` must be 1); `labels_`, `score_`, `n_iter_`, `n_clusters_` (and `ncut_`) have one entry per value. Both modes set `run_labels_`, `run_scores_`, `run_n_iter_` (and `run_ncuts_`).
+- **Shared products.** The 0/1 cluster indicators of the s instances form one sparse matrix V with R = Σ_t k_t rows. Each iteration computes F = K·Vᵀ (n × R) for all instances with one product, instead of s products, and the kernel matrix (or affinity) is computed and stored once. The rows of V are cluster-major: the rows of cluster c of all instances are next to each other.
+- **Matching.** Cluster ids of different runs are arbitrary. In each iteration the clusters of every run are renumbered to overlap most with the clusters of a reference run (the run with the most clusters; greedy, from the overlap counts). Then neighbouring rows of V hold similar points, which makes the Popcorn SpMM faster (2–15% in our measurements). Renumbering does not change the iteration of a run; the returned labels are renumbered. `Options::match_clusters = false` turns it off.
+- **Convergence.** Each run uses the convergence test of a single run and stops on its own. A stopped run has no rows in V and costs nothing in the later products.
+- **Start.** Default: random seed points (`init="seeds"`, seed `random_state`). The seed pass (each cluster starts as one point) is not counted in `n_iter_`.
+- **Products by input.** Dense kernel matrix (`popcorn`, also for the linear kernel, and precomputed): one cuSPARSE SpMM with the stacked V. Sparse K: one SpGEMM. Linear normalized cut (dense or sparse points): Cᵀ = V·X once, then F = X·C. FlashKKM: see below.
+- **FlashKKM.** The points must be sorted by cluster for the second product to be cheap (few clusters per block), and one point order cannot be sorted for every run. The stacked FlashKKM pass sorts the points by the reference run, computes each K tile once, and multiplies it with the rows of all runs that a block touches (a list of windows of 8 rows per block). Runs that disagree with the reference touch more windows. `POPCORN_FLASH_STACKED=shared` always uses one pass for all runs, `separate` one pass per run (the points sorted by that run), and `auto` (default) chooses from a cost estimate: d per pass for the first product plus `POPCORN_FLASH_WINDOW_COST` per window. `POPCORN_FLASH_STACKED_LOG=1` prints the choice in each iteration.
+- **Distances.** The stacked argmin compares the distances in double (a single run compares them in float). This matters in the seed pass: with the Gaussian kernel, a point far from all seeds has nearly equal distances to all of them. A point with κ = 0 in FP32 to every seed (for example exp(−γ‖x − s‖²) < 10⁻³⁸) still goes to cluster 0.
+- **Memory.** F needs 4·n·R bytes; FlashKKM also needs about 4·n·R bytes for its block products.
+- **Limits.** s·n < 2³¹, R < 2³⁰.
 
 ## FlashKKM
 

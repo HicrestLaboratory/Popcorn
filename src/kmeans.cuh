@@ -89,7 +89,8 @@ class Kmeans {
     Kmeans(const size_t n, const uint32_t d, const uint32_t k, const float tol, const DATA_TYPE * h_points, cudaDeviceProp* deviceProps,
             Kernel _kernel=Kernel::linear,
             KernelParams _params=KernelParams{},
-            bool _zscore=false);
+            bool _zscore=false,
+            bool _fp16=false);   // Gram matrix X X^T with FP16 inputs, FP32 accumulation
 
     /* Use a precomputed symmetric n x n kernel matrix (host memory, row-major) */
     Kmeans(const size_t n, const uint32_t k, const float tol, const DATA_TYPE * h_kernel_matrix,

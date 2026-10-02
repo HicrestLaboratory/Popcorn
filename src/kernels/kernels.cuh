@@ -197,6 +197,15 @@ void zscore_normalize(DATA_TYPE * d_points, const size_t n, const uint32_t d,
                       double * d_mean_out = nullptr, double * d_std_out = nullptr);
 
 /**
+ * @brief Gram matrix G = X X^T (n x n, FP32) of the row-major n x d points
+ * with FP16 inputs and FP32 accumulation (cublasGemmEx, tensor cores). d_X is
+ * rounded to FP16 in place (the values stay float), so that norms and
+ * diagonals computed from d_X afterwards match the GEMM inputs. Throws
+ * std::invalid_argument if |x| > 65504.
+ */
+void gram_fp16(cublasHandle_t handle, float * d_X, size_t n, uint32_t d, float * d_G);
+
+/**
  * @brief Apply given per-feature statistics (from zscore_normalize of the
  * training data) to other points: x_ij = (x_ij - mean_j) / std_j, in place.
  */

@@ -74,6 +74,93 @@ def _check_sparse_points(algorithm, zscore, fp16):
         raise ValueError("zscore and fp16 cannot be used with sparse X")
 
 
+def _cluster_counts(n_clusters):
+    """(ks, is_list): the numbers of clusters as a list of ints"""
+    if np.ndim(n_clusters) == 0:
+        return [int(n_clusters)], False
+    ks = [int(k) for k in np.asarray(n_clusters).ravel()]
+    if len(ks) == 0:
+        raise ValueError("n_clusters must not be empty")
+    return ks, True
+
+
+def _stacked_setup(init, random_state, n, ks, is_list, n_runs):
+    """Initial clusters and the stacked-run options for the library.
+    Returns (init_labels, stacked): stacked is None for one run from "mod",
+    "random", or labels (the existing single-run code)."""
+    n_runs = int(n_runs)
+    if n_runs < 1:
+        raise ValueError("n_runs must be at least 1")
+    if is_list and n_runs != 1:
+        raise ValueError("n_runs must be 1 when n_clusters is a list (each number of clusters runs once)")
+    many = is_list or n_runs > 1
+    if isinstance(init, str) and init == "auto":
+        init = "seeds" if many else "mod"
+    run_ks = ks if is_list else ks * n_runs
+    rng = np.random.default_rng(random_state)
+    if not many and not (isinstance(init, str) and init == "seeds"):
+        return _init_labels(init, random_state, n, ks[0]), None
+    stacked = dict(n_runs=n_runs, k_list=ks if is_list else None, init_seeds=False, seed=0, seed_points=None)
+    if isinstance(init, str):
+        if init == "seeds":
+            if max(run_ks) > n:
+                raise ValueError("n_clusters must be at most n_samples")
+            stacked["init_seeds"] = True
+            stacked["seed_points"] = np.concatenate([rng.choice(n, size=k, replace=False) for k in run_ks]).astype(np.int32)
+            return None, stacked
+        if init == "mod":
+            if not is_list:
+                raise ValueError('init="mod" gives the same start for every run; use "seeds" or "random" with n_runs > 1')
+            return np.stack([np.arange(n) % k for k in run_ks]).astype(np.int32), stacked
+        if init == "random":
+            return np.stack([rng.integers(0, k, size=n) for k in run_ks]).astype(np.int32), stacked
+        raise ValueError(f'init must be "auto", "seeds", "mod", "random", or an array of labels, not {init!r}')
+    labels = np.asarray(init)
+    if labels.ndim == 1 and len(run_ks) == 1:
+        labels = labels[None, :]
+    if labels.ndim != 2 or labels.shape != (len(run_ks), n):
+        raise ValueError(f"init must have shape ({len(run_ks)}, {n}): one row of labels per run")
+    if not np.issubdtype(labels.dtype, np.integer):
+        raise ValueError("init labels must be integers")
+    for row, k in zip(labels, run_ks):
+        if row.min() < 0 or row.max() >= k:
+            raise ValueError("init labels must be integers in [0, n_clusters)")
+    return np.ascontiguousarray(labels, dtype=np.int32), stacked
+
+
+def _set_run_attributes(est, result, ks, is_list, ncut=False):
+    """Fitted attributes from a library result (single or stacked runs)"""
+    if "run_k" not in result:
+        est.labels_ = result["labels"]
+        est.score_ = result["score"]
+        est.n_iter_ = result["n_iter"]
+        est.n_clusters_ = ks[0]
+        if ncut:
+            est.ncut_ = result["ncut"]
+        return
+    est.run_labels_ = result["run_labels"]
+    est.run_scores_ = result["run_score"]
+    est.run_n_iter_ = result["run_n_iter"]
+    if ncut:
+        est.run_ncuts_ = result["run_ncut"]
+    if is_list:
+        est.labels_ = result["run_labels"]
+        est.score_ = result["run_score"]
+        est.n_iter_ = result["run_n_iter"]
+        est.n_clusters_ = np.asarray(ks)
+        if ncut:
+            est.ncut_ = result["run_ncut"]
+    else:
+        b = int(result["best_run"])
+        est.best_run_ = b
+        est.labels_ = result["labels"]
+        est.score_ = result["score"]
+        est.n_iter_ = result["n_iter"]
+        est.n_clusters_ = ks[0]
+        if ncut:
+            est.ncut_ = result["ncut"]
+
+
 def _init_labels(init, random_state, n, k):
     """Initial clusters for the library: None (point i in cluster i mod k) or n int32 labels"""
     if isinstance(init, str):
@@ -95,8 +182,10 @@ class KernelKMeans:
 
     Parameters
     ----------
-    n_clusters : int
-        Number of clusters.
+    n_clusters : int or list of int
+        Number of clusters. A list runs kernel k-means once for each value,
+        stacked (see "Stacked runs"); labels_, score_, and n_iter_ then have
+        one entry per value.
     kernel : {"gaussian", "linear", "polynomial", "sigmoid", "precomputed"}
         Kernel function (sklearn definitions):
         gaussian exp(-gamma ||x - y||^2), linear x.y,
@@ -114,8 +203,11 @@ class KernelKMeans:
     algorithm : {"popcorn", "flash"}
         "popcorn" stores the kernel matrix; "flash" (FlashKKM) does not.
     fp16 : bool
-        "flash" only: FP16 inputs for the Gram matrix P P^T (FP32 accumulation).
-        Needs |x| <= 65504 (use zscore=True or scale the data).
+        FP16 inputs for the Gram matrix X X^T (FP32 accumulation, tensor
+        cores): in every FlashKKM pass, or once when "popcorn" builds the
+        kernel matrix (which is still stored in FP32). The points are rounded
+        to FP16. Needs |x| <= 65504 (use zscore=True or scale the data). Not
+        for sparse X or kernel="precomputed"; predict with "popcorn" stays FP32.
     zscore : bool
         Z-score normalize each feature on the GPU before clustering.
     max_iter : int
@@ -126,23 +218,42 @@ class KernelKMeans:
         False: always run max_iter iterations.
     device : int
         CUDA device.
-    init : {"mod", "random"} or array-like of int, shape (n_samples,)
-        Initial clusters: "mod" puts point i in cluster i mod n_clusters,
-        "random" draws each label uniformly (random_state), an array gives
-        the labels.
+    init : {"auto", "seeds", "mod", "random"} or array-like of int
+        Initial clusters. "seeds": n_clusters distinct random points
+        (random_state) are the first centroids, and each point starts in the
+        cluster of the nearest seed in the kernel feature space. "mod" puts
+        point i in cluster i mod n_clusters, "random" draws each label
+        uniformly (random_state). An array gives the labels: shape
+        (n_samples,), or (number of runs, n_samples) for stacked runs.
+        "auto": "seeds" for stacked runs, else "mod".
     random_state : int or None
-        Seed for init="random".
+        Seed for init="seeds" and init="random".
 
     Attributes (after fit)
     ----------------------
     labels_ : ndarray of int32, shape (n_samples,)
+        (n_clusters a list: shape (len(n_clusters), n_samples))
     score_ : float
         Kernel k-means objective sum_i ||phi(x_i) - mu_c(i)||^2 of the last iteration.
     n_iter_ : int
+    n_clusters_ : int (n_clusters a list: ndarray)
     init_time_ : float
         Seconds for the setup (copy to the GPU; for "popcorn" also the kernel matrix).
     run_time_ : float
-        Seconds for the iterations.
+        Seconds for the iterations (stacked runs: all runs together).
+    run_labels_, run_scores_, run_n_iter_ : stacked runs only, one entry per run
+    best_run_ : int, fit with n_runs > 1 only: the run in labels_, score_, n_iter_
+
+    Stacked runs
+    ------------
+    ``fit(X, n_runs=s)`` runs s instances from different initial clusters,
+    and ``n_clusters=[k1, k2, ...]`` one instance per number of clusters.
+    The instances share the kernel matrix (or the FlashKKM pass), and each
+    iteration computes the cluster sums of all instances with one product
+    with the stacked cluster indicator V (sum_t k_t rows). Each instance
+    stops when it converges. With n_runs > 1 the run with the lowest score
+    gives labels_, score_, and n_iter_. With "popcorn" the linear kernel also
+    uses the stored kernel matrix.
 
     Sparse X
     --------
@@ -162,7 +273,7 @@ class KernelKMeans:
 
     def __init__(self, n_clusters=8, *, kernel="gaussian", gamma=None, coef0=1.0, degree=2,
                  algorithm="popcorn", fp16=False, zscore=False, max_iter=300, tol=1e-4,
-                 check_convergence=True, device=0, init="mod", random_state=None):
+                 check_convergence=True, device=0, init="auto", random_state=None):
         self.n_clusters = n_clusters
         self.kernel = kernel
         self.init = init
@@ -178,14 +289,17 @@ class KernelKMeans:
         self.check_convergence = check_convergence
         self.device = device
 
-    def fit(self, X, y=None):
+    def fit(self, X, y=None, n_runs=1):
         """Cluster X (array-like, n_samples x n_features; or the kernel matrix
-        for kernel="precomputed"). Returns self."""
+        for kernel="precomputed"). n_runs > 1: stacked runs from different
+        initial clusters; the best (lowest score) is kept. Returns self."""
         if self.kernel not in _KERNELS:
             raise ValueError(f"kernel must be one of {_KERNELS}, not {self.kernel!r}")
         if self.algorithm not in _ALGORITHMS:
             raise ValueError(f"algorithm must be one of {_ALGORITHMS}, not {self.algorithm!r}")
-        init_labels = _init_labels(self.init, self.random_state, X.shape[0], int(self.n_clusters))
+        ks, is_list = _cluster_counts(self.n_clusters)
+        init_labels, stacked = _stacked_setup(self.init, self.random_state, X.shape[0], ks, is_list, n_runs)
+        k_arg = 0 if is_list else ks[0]
         if self.kernel == "precomputed":
             if self.algorithm != "popcorn":
                 raise ValueError('kernel="precomputed" needs algorithm="popcorn"')
@@ -193,50 +307,48 @@ class KernelKMeans:
                 raise ValueError('zscore and fp16 cannot be used with kernel="precomputed"')
             common = dict(max_iter=int(self.max_iter), tol=float(self.tol),
                           check_convergence=bool(self.check_convergence), device=int(self.device),
-                          init_labels=init_labels)
+                          init_labels=init_labels, stacked=stacked)
             if _is_sparse(X):
                 indptr, indices, data = _symmetric_csr(X, "kernel")
-                result = _popcorn.fit_precomputed_sparse(indptr, indices, data, int(self.n_clusters), **common)
+                result = _popcorn.fit_precomputed_sparse(indptr, indices, data, k_arg, **common)
             else:
                 X = np.ascontiguousarray(X, dtype=np.float32)
-                result = _popcorn.fit_precomputed(X, int(self.n_clusters), **common)
+                result = _popcorn.fit_precomputed(X, k_arg, **common)
         elif _is_sparse(X):
             _check_sparse_points(self.algorithm, self.zscore, self.fp16)
             gamma = -1.0 if self.gamma is None else float(self.gamma)
             if gamma < 0.0 and self.gamma is not None:
                 raise ValueError("gamma must be >= 0")
             indptr, indices, data, d = _sparse_points(X)
-            result = _popcorn.fit_sparse(indptr, indices, data, d, int(self.n_clusters), kernel=self.kernel,
+            result = _popcorn.fit_sparse(indptr, indices, data, d, k_arg, kernel=self.kernel,
                                          gamma=gamma, coef0=float(self.coef0), degree=int(self.degree),
                                          max_iter=int(self.max_iter), tol=float(self.tol),
                                          check_convergence=bool(self.check_convergence),
-                                         device=int(self.device), init_labels=init_labels)
+                                         device=int(self.device), init_labels=init_labels, stacked=stacked)
         else:
             X = np.ascontiguousarray(X, dtype=np.float32)
             gamma = -1.0 if self.gamma is None else float(self.gamma)
             if gamma < 0.0 and self.gamma is not None:
                 raise ValueError("gamma must be >= 0")
-            result = _popcorn.fit(X, int(self.n_clusters), algorithm=self.algorithm, kernel=self.kernel,
+            result = _popcorn.fit(X, k_arg, algorithm=self.algorithm, kernel=self.kernel,
                                   gamma=gamma, coef0=float(self.coef0), degree=int(self.degree),
                                   zscore=bool(self.zscore), fp16=bool(self.fp16),
                                   max_iter=int(self.max_iter), tol=float(self.tol),
                                   check_convergence=bool(self.check_convergence),
-                                  device=int(self.device), init_labels=init_labels)
+                                  device=int(self.device), init_labels=init_labels, stacked=stacked)
 
-        self.labels_ = result["labels"]
+        _set_run_attributes(self, result, ks, is_list)
         self._X_fit = X if self.kernel != "precomputed" and not _is_sparse(X) else None
-        self._cluster_norms = {}   # (algorithm, fp16) -> c~ for labels_
-        self.score_ = result["score"]
-        self.n_iter_ = result["n_iter"]
+        self._cluster_norms = {}   # (algorithm, fp16, k) -> c~ for the labels of k
         self.init_time_ = result["init_seconds"]
         self.run_time_ = result["run_seconds"]
         return self
 
-    def fit_predict(self, X, y=None):
+    def fit_predict(self, X, y=None, n_runs=1):
         """Cluster X and return labels_."""
-        return self.fit(X).labels_
+        return self.fit(X, n_runs=n_runs).labels_
 
-    def predict(self, X, algorithm=None, fp16=None):
+    def predict(self, X, algorithm=None, fp16=None, n_clusters=None):
         """Cluster of each row of X (array-like, n_samples x n_features):
         the nearest cluster centroid of the fit in the kernel feature space,
         argmin_c -2 (1/|c|) sum_{p in c} K(x, p) + (1/|c|^2) sum_{p,q in c} K(p, q).
@@ -249,6 +361,8 @@ class KernelKMeans:
         fp16 : bool or None
             "flash" only. None: the fp16 setting of fit (if the algorithm of
             fit is "flash"), else False.
+        n_clusters : int or None
+            Needed if n_clusters of the fit is a list: the clustering to use.
 
         The first call for an (algorithm, fp16) setting also computes the
         cluster norms of the fit, which costs about one iteration over the
@@ -276,11 +390,21 @@ class KernelKMeans:
                            gamma=-1.0 if self.gamma is None else float(self.gamma),
                            coef0=float(self.coef0), degree=int(self.degree), zscore=bool(self.zscore),
                            fp16=bool(fp16), device=int(self.device))
-        key = (algorithm, bool(fp16))
+        if np.ndim(self.n_clusters_) == 0:
+            if n_clusters is not None and int(n_clusters) != int(self.n_clusters_):
+                raise ValueError(f"the fit has n_clusters={self.n_clusters_}")
+            k, labels = int(self.n_clusters_), self.labels_
+        else:
+            if n_clusters is None:
+                raise ValueError("n_clusters of the fit is a list: pass n_clusters to predict")
+            matches = np.flatnonzero(self.n_clusters_ == int(n_clusters))
+            if len(matches) == 0:
+                raise ValueError(f"n_clusters={n_clusters} is not one of {list(self.n_clusters_)}")
+            k, labels = int(n_clusters), np.ascontiguousarray(self.labels_[matches[0]])
+        key = (algorithm, bool(fp16), k)
         if key not in self._cluster_norms:
-            self._cluster_norms[key] = _popcorn.cluster_norms(self._X_fit, self.labels_, int(self.n_clusters),
-                                                              **kernel_args)
-        return _popcorn.predict(self._X_fit, self.labels_, self._cluster_norms[key], X, **kernel_args)
+            self._cluster_norms[key] = _popcorn.cluster_norms(self._X_fit, labels, k, **kernel_args)
+        return _popcorn.predict(self._X_fit, labels, self._cluster_norms[key], X, **kernel_args)
 
 
 class KernelKMeansNormCut:
@@ -299,7 +423,8 @@ class KernelKMeansNormCut:
 
     Parameters
     ----------
-    n_clusters : int
+    n_clusters : int or list of int
+        A list runs once for each value, stacked (as in KernelKMeans).
     affinity : {"gaussian", "linear", "polynomial", "sigmoid", "precomputed"}
         A = kappa(X X^T) for the points X (same definitions as KernelKMeans),
         or "precomputed": fit takes A, a dense ndarray or a scipy.sparse
@@ -338,12 +463,15 @@ class KernelKMeansNormCut:
     n_iter_, init_time_, run_time_
         run_time_ includes one pass for the degrees and one for the final
         objective.
+    n_clusters_, run_labels_, run_scores_, run_ncuts_, run_n_iter_, best_run_
+        As in KernelKMeans (stacked runs). With n_runs > 1 the run with the
+        lowest score_ (weighted kernel k-means objective) is kept.
 
     """
 
     def __init__(self, n_clusters=8, *, affinity="gaussian", gamma=None, coef0=1.0, degree=2, sigma=0.0,
                  algorithm="popcorn", fp16=False, zscore=False, max_iter=300, tol=1e-4,
-                 check_convergence=True, device=0, init="mod", random_state=None):
+                 check_convergence=True, device=0, init="auto", random_state=None):
         self.n_clusters = n_clusters
         self.affinity = affinity
         self.init = init
@@ -360,39 +488,43 @@ class KernelKMeansNormCut:
         self.check_convergence = check_convergence
         self.device = device
 
-    def fit(self, X, y=None):
+    def fit(self, X, y=None, n_runs=1):
         """X: points (n_samples x n_features), or the affinity matrix for
-        affinity="precomputed". Returns self."""
+        affinity="precomputed". n_runs > 1: stacked runs from different
+        initial clusters; the best (lowest score) is kept. Returns self."""
         if self.affinity not in _KERNELS:
             raise ValueError(f"affinity must be one of {_KERNELS}, not {self.affinity!r}")
         if self.algorithm not in _ALGORITHMS:
             raise ValueError(f"algorithm must be one of {_ALGORITHMS}, not {self.algorithm!r}")
         if self.sigma < 0:
             raise ValueError("sigma must be >= 0")
+        ks, is_list = _cluster_counts(self.n_clusters)
+        init_labels, stacked = _stacked_setup(self.init, self.random_state, X.shape[0], ks, is_list, n_runs)
+        k_arg = 0 if is_list else ks[0]
         common = dict(sigma=float(self.sigma), max_iter=int(self.max_iter), tol=float(self.tol),
                       check_convergence=bool(self.check_convergence), device=int(self.device),
-                      init_labels=_init_labels(self.init, self.random_state, X.shape[0], int(self.n_clusters)))
+                      init_labels=init_labels, stacked=stacked)
 
         if self.affinity == "precomputed":
             if self.algorithm != "popcorn" or self.fp16 or self.zscore:
                 raise ValueError('affinity="precomputed" needs algorithm="popcorn", fp16=False, zscore=False')
             if _is_sparse(X):
                 indptr, indices, data = _symmetric_csr(X, "affinity")
-                result = _popcorn.fit_ncut_sparse(indptr, indices, data, int(self.n_clusters), **common)
+                result = _popcorn.fit_ncut_sparse(indptr, indices, data, k_arg, **common)
             else:
                 A = np.ascontiguousarray(X, dtype=np.float32)
                 if A.ndim != 2 or A.shape[0] != A.shape[1]:
                     raise ValueError("the affinity matrix must be square")
                 if not np.allclose(A, A.T, rtol=1e-5, atol=1e-6 * max(float(np.abs(A).max()), 1e-30)):
                     raise ValueError("the affinity matrix must be symmetric")
-                result = _popcorn.fit_ncut_dense(A, int(self.n_clusters), **common)
+                result = _popcorn.fit_ncut_dense(A, k_arg, **common)
         elif _is_sparse(X):
             _check_sparse_points(self.algorithm, self.zscore, self.fp16)
             gamma = -1.0 if self.gamma is None else float(self.gamma)
             if self.gamma is not None and gamma < 0:
                 raise ValueError("gamma must be >= 0")
             indptr, indices, data, d = _sparse_points(X)
-            result = _popcorn.fit_ncut_sparse_points(indptr, indices, data, d, int(self.n_clusters),
+            result = _popcorn.fit_ncut_sparse_points(indptr, indices, data, d, k_arg,
                                                      affinity=self.affinity, gamma=gamma, coef0=float(self.coef0),
                                                      degree=int(self.degree), **common)
         else:
@@ -400,21 +532,18 @@ class KernelKMeansNormCut:
             if self.gamma is not None and gamma < 0:
                 raise ValueError("gamma must be >= 0")
             X = np.ascontiguousarray(X, dtype=np.float32)
-            result = _popcorn.fit_ncut(X, int(self.n_clusters), algorithm=self.algorithm, affinity=self.affinity,
+            result = _popcorn.fit_ncut(X, k_arg, algorithm=self.algorithm, affinity=self.affinity,
                                        gamma=gamma, coef0=float(self.coef0), degree=int(self.degree),
                                        zscore=bool(self.zscore), fp16=bool(self.fp16), **common)
 
-        self.labels_ = result["labels"]
-        self.score_ = result["score"]
-        self.ncut_ = result["ncut"]
-        self.n_iter_ = result["n_iter"]
+        _set_run_attributes(self, result, ks, is_list, ncut=True)
         self.init_time_ = result["init_seconds"]
         self.run_time_ = result["run_seconds"]
         return self
 
-    def fit_predict(self, X, y=None):
+    def fit_predict(self, X, y=None, n_runs=1):
         """Cluster X and return labels_."""
-        return self.fit(X).labels_
+        return self.fit(X, n_runs=n_runs).labels_
 
 
 class KMeans:
