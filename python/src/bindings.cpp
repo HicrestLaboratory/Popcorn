@@ -112,6 +112,9 @@ void set_stacked(popcorn::Options& options, const py::object& stacked)
         const IntArray points = py::cast<IntArray>(s["seed_points"]);
         options.seed_points.assign(points.data(), points.data() + points.size());
     }
+    if (s.contains("encoding")) {
+        options.stacked_encoding = py::cast<std::string>(s["encoding"]);
+    }
     if (s.contains("force")) {
         options.force_stacked = py::cast<bool>(s["force"]);
     }

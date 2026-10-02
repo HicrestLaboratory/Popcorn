@@ -137,6 +137,10 @@ StackedOptions stacked_options(const Options& options, const bool ncut)
     o.tol = options.tol;
     o.check_converged = options.check_converged;
     o.match = options.match_clusters;
+    if (options.stacked_encoding != "plain" && options.stacked_encoding != "tree") {
+        throw std::invalid_argument("stacked_encoding must be plain or tree");
+    }
+    o.tree = options.stacked_encoding == "tree";
     return o;
 }
 

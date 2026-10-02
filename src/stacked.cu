@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
@@ -174,6 +175,108 @@ __global__ void relabel(int32_t * labels, const int32_t * map, const size_t n)
     const size_t a = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
     if (a < n) {
         labels[a] = map[labels[a]];
+    }
+}
+
+/* ---- tree (delta) encoding of V ----
+ * A row r of V is stored either in full or as Delta_r = V_r - V_p for a parent
+ * row p; then F_r = F_p + (A Delta_r^T), and the parents are added level by
+ * level after the product. The parents form a minimum spanning tree of the rows
+ * of the active runs plus a root (edge weight nnz(V_r - V_p) between rows, |V_r|
+ * to the root). */
+
+/* O(v1, v2) = |cluster v1 intersect cluster v2| for virtual indices v1 < v2 of
+ * different active runs (thread: point a) */
+__global__ void pair_overlaps(const int32_t * labels, const char * in_v, const uint32_t * koff, const uint32_t s,
+                              const size_t n, const uint32_t R, int32_t * O)
+{
+    const size_t a = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    if (a >= n) {
+        return;
+    }
+    for (uint32_t t = 0; t < s; ++t) {
+        const int32_t c = labels[static_cast<size_t>(t)*n + a];
+        if (!in_v[t] || c < 0) {
+            continue;
+        }
+        const size_t v1 = koff[t] + c;
+        for (uint32_t u = t + 1; u < s; ++u) {
+            const int32_t d = labels[static_cast<size_t>(u)*n + a];
+            if (in_v[u] && d >= 0) {
+                atomicAdd(O + v1*R + koff[u] + d, 1);
+            }
+        }
+    }
+}
+
+/* Entries of the encoded V. Thread (a, u): r = the row of point a in run u. A
+ * +1 entry (r, a) if r has no parent or a is not in the parent; a -1 entry
+ * (ch, a) for each child ch of r that does not contain a. COUNT: number of
+ * entries per thread; else write them at offset[idx] (key: row, payload:
+ * column << 1 | (value < 0)). */
+template <bool COUNT>
+__global__ void tree_entries(const int32_t * labels, const char * in_v, const int32_t * row, const uint32_t * koff,
+                             const uint32_t s, const size_t n, const int32_t * parent, const int32_t * child_ptr,
+                             const int32_t * child, const int32_t * row_run, const int32_t * row_clus,
+                             int32_t * count, const int32_t * offset, int32_t * keys, int64_t * pay)
+{
+    const size_t idx = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    if (idx >= s*n) {
+        return;
+    }
+    const size_t a = idx / s;
+    const uint32_t u = idx % s;
+    const int32_t c = labels[static_cast<size_t>(u)*n + a];
+    if (!in_v[u] || c < 0) {
+        if (COUNT) {
+            count[idx] = 0;
+        }
+        return;
+    }
+    const int32_t r = row[koff[u] + c];
+    int32_t m = 0;
+    const int32_t pos = COUNT ? 0 : offset[idx];
+    const int32_t p = parent[r];
+    if (p < 0 || labels[static_cast<size_t>(row_run[p])*n + a] != row_clus[p]) {
+        if (!COUNT) {
+            keys[pos + m] = r;
+            pay[pos + m] = static_cast<int64_t>(a) << 1;
+        }
+        ++m;
+    }
+    for (int32_t e = child_ptr[r]; e < child_ptr[r + 1]; ++e) {
+        const int32_t ch = child[e];
+        if (labels[static_cast<size_t>(row_run[ch])*n + a] != row_clus[ch]) {
+            if (!COUNT) {
+                keys[pos + m] = ch;
+                pay[pos + m] = (static_cast<int64_t>(a) << 1) | 1;
+            }
+            ++m;
+        }
+    }
+    if (COUNT) {
+        count[idx] = m;
+    }
+}
+
+__global__ void unpack_entries(const int64_t * pay, int32_t * cols, float * vals, const size_t count)
+{
+    const size_t i = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    if (i < count) {
+        cols[i] = static_cast<int32_t>(pay[i] >> 1);
+        vals[i] = (pay[i] & 1) ? -1.0f : 1.0f;
+    }
+}
+
+/* F(a, rows[i]) += F(a, parents[i]) for the rows of one tree level */
+__global__ void add_parent_rows(float * F, const uint32_t R, const int32_t * rows, const int32_t * parents,
+                                const int nr, const size_t n)
+{
+    const size_t idx = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    if (idx < static_cast<size_t>(nr)*n) {
+        const int i = idx % nr;
+        const size_t a = idx / nr;
+        F[a*R + rows[i]] += F[a*R + parents[i]];
     }
 }
 
@@ -369,16 +472,64 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     CHECK_CUDA_ERROR(cudaMemcpy(d_koff, L.koff.data(), sizeof(uint32_t)*s, cudaMemcpyHostToDevice));
     CHECK_CUDA_ERROR(cudaMemcpy(d_ks, L.ks.data(), sizeof(uint32_t)*s, cudaMemcpyHostToDevice));
 
-    /* CUB temporary storage: radix sort of the V entries, per-instance sums */
+    /* Tree encoding buffers (all allocated here) */
+    const bool tree = o.tree && s > 1 && affinity.linear_in_v() &&
+                      static_cast<uint64_t>(R)*R <= (uint64_t(1) << 26);
+    int32_t * d_PO = nullptr;            // R x R overlap counts (virtual indices)
+    int32_t * h_PO = nullptr;            // pinned host copy
+    int32_t * d_tcount = nullptr;       // s n + 1
+    int32_t * d_toff = nullptr;         // s n + 1
+    int32_t * d_tkeys = nullptr;        // s n
+    int32_t * d_tkeys_sorted = nullptr;
+    int64_t * d_tpay = nullptr;         // s n
+    int64_t * d_tpay_sorted = nullptr;
+    int32_t * d_tcols = nullptr;        // s n
+    float * d_tvals = nullptr;          // s n
+    int32_t * d_trowptr = nullptr;      // R + 1
+    int32_t * d_tree = nullptr;         // parent (R), child_ptr (R + 1), child (R), row_run (R), row_clus (R),
+                                        // level rows (R), level parents (R)
+    std::vector<int32_t> h_row_run(R), h_row_clus(R), h_row_virt(R);
+    for (uint32_t t = 0; t < s; ++t) {
+        for (uint32_t c = 0; c < L.ks[t]; ++c) {
+            const int32_t r = L.row[L.koff[t] + c];
+            h_row_run[r] = static_cast<int32_t>(t);
+            h_row_clus[r] = static_cast<int32_t>(c);
+            h_row_virt[r] = static_cast<int32_t>(L.koff[t] + c);
+        }
+    }
+    if (tree) {
+        CHECK_CUDA_ERROR(cudaMalloc(&d_PO, sizeof(int32_t)*R*R));
+        CHECK_CUDA_ERROR(cudaMallocHost(&h_PO, sizeof(int32_t)*R*R));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tcount, sizeof(int32_t)*(sn + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_toff, sizeof(int32_t)*(sn + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tkeys, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tkeys_sorted, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tpay, sizeof(int64_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tpay_sorted, sizeof(int64_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tcols, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tvals, sizeof(float)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_trowptr, sizeof(int32_t)*(R + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_tree, sizeof(int32_t)*(7*R + 1)));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 3*R + 1, h_row_run.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 4*R + 1, h_row_clus.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
+    }
+
+    /* CUB temporary storage: radix sort of the V entries, per-instance sums
+     * (tree encoding: scan of the entry counts, sort of the entries) */
     const int end_bit = bits_for(R);
     thrust::counting_iterator<size_t> first(0);
     auto inst_begin = thrust::make_transform_iterator(first, InstanceOffsetOp{n});
-    size_t b1 = 0, b2 = 0;
+    size_t b1 = 0, b2 = 0, b3 = 0, b4 = 0;
     CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(nullptr, b1, d_keys, d_keys_sorted, d_cols, d_colind,
                                                      static_cast<int>(sn), 0, end_bit));
     CHECK_CUDA_ERROR(cub::DeviceSegmentedReduce::Sum(nullptr, b2, d_mins, d_cost, static_cast<int>(s),
                                                      inst_begin, inst_begin + 1));
-    const size_t temp_bytes = std::max(b1, b2);
+    if (tree) {
+        CHECK_CUDA_ERROR(cub::DeviceScan::ExclusiveSum(nullptr, b3, d_tcount, d_toff, static_cast<int>(sn + 1)));
+        CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(nullptr, b4, d_tkeys, d_tkeys_sorted, d_tpay,
+                                                         d_tpay_sorted, static_cast<int>(sn), 0, end_bit));
+    }
+    const size_t temp_bytes = std::max(std::max(b1, b2), std::max(b3, b4));
     void * d_temp;
     CHECK_CUDA_ERROR(cudaMalloc(&d_temp, temp_bytes));
 
@@ -423,8 +574,162 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     S.h_row = L.row.data();
     S.h_in_v = in_v.data();
 
+    /* Tree encoding of V for the current labels (V with the plain row
+     * pointers d_rowptr must be built first). Returns false if the encoding
+     * has 0.9 or more times the nonzeros of V (then V is used). The minimum
+     * spanning tree (Prim, O(R^2)) is computed on the host from the overlap
+     * counts; everything else is on the GPU. */
+    const bool tree_log = getenv("POPCORN_STACKED_LOG") != nullptr;
+    std::vector<int32_t> h_rowptr(R + 1), h_parent(R), h_child_ptr(R + 1), h_child(R), h_lv(2*R);
+    std::vector<int32_t> h_level_start;
+    std::vector<int64_t> key(R);
+    std::vector<char> done(R);
+    int64_t enc_nnz_last = 0;
+    auto tree_encode = [&](const int32_t nnz, cusparseSpMatDescr_t& Venc) -> bool {
+        const unsigned blocks_n = static_cast<unsigned>((n + threads - 1) / threads);
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_PO, 0, sizeof(int32_t)*R*R));
+        pair_overlaps<<<blocks_n, threads>>>(d_labels, d_in_v, d_koff, s, n, R, d_PO);
+        CHECK_CUDA_ERROR(cudaMemcpy(h_PO, d_PO, sizeof(int32_t)*R*R, cudaMemcpyDeviceToHost));
+        CHECK_CUDA_ERROR(cudaMemcpy(h_rowptr.data(), d_rowptr, sizeof(int32_t)*(R + 1), cudaMemcpyDeviceToHost));
+        /* Prim over the rows of the runs in V, with a root: key = cost to attach */
+        std::vector<int32_t> active;
+        for (uint32_t r = 0; r < R; ++r) {
+            h_parent[r] = -1;
+            if (in_v[h_row_run[r]]) {
+                active.push_back(static_cast<int32_t>(r));
+                key[r] = h_rowptr[r + 1] - h_rowptr[r];
+                done[r] = 0;
+            }
+        }
+        auto weight = [&](const int32_t r1, const int32_t r2) -> int64_t {
+            const int64_t sz = static_cast<int64_t>(h_rowptr[r1 + 1] - h_rowptr[r1]) + (h_rowptr[r2 + 1] - h_rowptr[r2]);
+            if (h_row_run[r1] == h_row_run[r2]) {
+                return sz;     // clusters of one run are disjoint
+            }
+            const int32_t v1 = std::min(h_row_virt[r1], h_row_virt[r2]);
+            const int32_t v2 = std::max(h_row_virt[r1], h_row_virt[r2]);
+            return sz - 2*static_cast<int64_t>(h_PO[static_cast<size_t>(v1)*R + v2]);
+        };
+        std::vector<int32_t> order;   // rows in the order they join the tree (parents before children)
+        order.reserve(active.size());
+        for (size_t step = 0; step < active.size(); ++step) {
+            int32_t v = -1;
+            for (const int32_t r : active) {
+                if (!done[r] && (v < 0 || key[r] < key[v])) {
+                    v = r;
+                }
+            }
+            done[v] = 1;
+            order.push_back(v);
+            for (const int32_t r : active) {
+                if (!done[r]) {
+                    const int64_t w = weight(r, v);
+                    if (w < key[r]) {
+                        key[r] = w;
+                        h_parent[r] = v;
+                    }
+                }
+            }
+        }
+        int64_t enc_nnz = 0;
+        for (const int32_t r : active) {
+            enc_nnz += key[r];
+        }
+        enc_nnz_last = enc_nnz;
+        if (enc_nnz >= 0.9*static_cast<double>(nnz)) {
+            return false;
+        }
+        /* children (CSR) and levels by depth */
+        std::fill(h_child_ptr.begin(), h_child_ptr.end(), 0);
+        for (const int32_t r : active) {
+            if (h_parent[r] >= 0) {
+                h_child_ptr[h_parent[r] + 1] += 1;
+            }
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+            h_child_ptr[r + 1] += h_child_ptr[r];
+        }
+        std::vector<int32_t> fill(h_child_ptr.begin(), h_child_ptr.end() - 1);
+        std::vector<int32_t> depth(R, 0);
+        int32_t max_depth = 0;
+        for (const int32_t r : order) {
+            if (h_parent[r] >= 0) {
+                h_child[fill[h_parent[r]]++] = r;
+                depth[r] = depth[h_parent[r]] + 1;
+                max_depth = std::max(max_depth, depth[r]);
+            }
+        }
+        h_level_start.assign(max_depth + 2, 0);
+        for (const int32_t r : order) {
+            if (depth[r] > 0) {
+                h_level_start[depth[r] + 1] += 1;
+            }
+        }
+        for (int32_t d = 1; d <= max_depth; ++d) {
+            h_level_start[d + 1] += h_level_start[d];
+        }
+        std::vector<int32_t> lpos(h_level_start.begin(), h_level_start.end());
+        const int32_t n_child = h_level_start[max_depth + 1];
+        for (const int32_t r : order) {
+            if (depth[r] > 0) {
+                const int32_t i = lpos[depth[r]]++;
+                h_lv[i] = r;
+                h_lv[n_child + i] = h_parent[r];
+            }
+        }
+        int32_t * d_parent = d_tree;
+        int32_t * d_child_ptr = d_tree + R;
+        int32_t * d_child = d_tree + 2*R + 1;
+        CHECK_CUDA_ERROR(cudaMemcpy(d_parent, h_parent.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_child_ptr, h_child_ptr.data(), sizeof(int32_t)*(R + 1), cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_child, h_child.data(), sizeof(int32_t)*std::max(n_child, 1),
+                                    cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 5*R + 1, h_lv.data(), sizeof(int32_t)*std::max(n_child, 1),
+                                    cudaMemcpyHostToDevice));
+        CHECK_CUDA_ERROR(cudaMemcpy(d_tree + 6*R + 1, h_lv.data() + n_child, sizeof(int32_t)*std::max(n_child, 1),
+                                    cudaMemcpyHostToDevice));
+        /* entries: count, scan, write, sort by row (stable: columns stay increasing) */
+        const int32_t * d_row_run = d_tree + 3*R + 1;
+        const int32_t * d_row_clus = d_tree + 4*R + 1;
+        tree_entries<true><<<blocks_sn, threads>>>(d_labels, d_in_v, d_row, d_koff, s, n, d_parent, d_child_ptr,
+                                                   d_child, d_row_run, d_row_clus, d_tcount, nullptr, nullptr,
+                                                   nullptr);
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_tcount + sn, 0, sizeof(int32_t)));
+        size_t b = temp_bytes;
+        CHECK_CUDA_ERROR(cub::DeviceScan::ExclusiveSum(d_temp, b, d_tcount, d_toff, static_cast<int>(sn + 1)));
+        tree_entries<false><<<blocks_sn, threads>>>(d_labels, d_in_v, d_row, d_koff, s, n, d_parent, d_child_ptr,
+                                                    d_child, d_row_run, d_row_clus, nullptr, d_toff, d_tkeys,
+                                                    d_tpay);
+        int32_t total = 0;
+        CHECK_CUDA_ERROR(cudaMemcpy(&total, d_toff + sn, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        if (total != enc_nnz) {
+            throw std::logic_error("tree encoding: entry count differs from the tree cost");
+        }
+        b = temp_bytes;
+        CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(d_temp, b, d_tkeys, d_tkeys_sorted, d_tpay, d_tpay_sorted,
+                                                         total, 0, end_bit));
+        unpack_entries<<<(total + threads - 1)/threads, threads>>>(d_tpay_sorted, d_tcols, d_tvals, total);
+        row_pointers<<<(R + 1 + threads - 1)/threads, threads>>>(d_tkeys_sorted, total, d_trowptr, R);
+        CHECK_CUSPARSE_ERROR(cusparseCreateCsr(&Venc, R, n, total, d_trowptr, d_tcols, d_tvals,
+                                               CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                                               CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F));
+        return true;
+    };
+    /* After the product with the encoded V: F_r += F_parent(r), by level */
+    auto add_parents = [&]() {
+        /* level rows at d_tree + 5R + 1, their parents at d_tree + 6R + 1 (same order) */
+        for (size_t d = 1; d + 1 < h_level_start.size(); ++d) {
+            const int nr = h_level_start[d + 1] - h_level_start[d];
+            if (nr > 0) {
+                const size_t count = static_cast<size_t>(nr)*n;
+                add_parent_rows<<<(count + threads - 1)/threads, threads>>>(
+                    d_F, R, d_tree + 5*R + 1 + h_level_start[d], d_tree + 6*R + 1 + h_level_start[d], nr, n);
+            }
+        }
+    };
+
     /* V from the current labels of the instances in in_v, then F = A V^T and the row statistics */
-    auto product_and_stats = [&]() {
+    auto product_and_stats = [&](const bool allow_tree) {
         CHECK_CUDA_ERROR(cudaMemcpy(d_in_v, in_v.data(), s, cudaMemcpyHostToDevice));
         stacked_keys<<<blocks_sn, threads>>>(d_labels, d_in_v, d_row, d_koff, s, n, R, d_keys, d_cols);
         size_t b = temp_bytes;
@@ -441,7 +746,28 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
                                                CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F));
         S.V = V;
         S.nnz = nnz;
+        cusparseSpMatDescr_t Venc = nullptr;
+        bool encoded = false;
+        if (tree && allow_tree) {
+            const auto t0 = std::chrono::steady_clock::now();
+            encoded = tree_encode(nnz, Venc);
+            if (tree_log) {
+                CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+                fprintf(stderr, "stacked tree: nnz %d, encoded %lld (%.3f), %s, depth %zu, build %.2f ms\n", nnz,
+                        static_cast<long long>(enc_nnz_last), enc_nnz_last / std::max(1.0, static_cast<double>(nnz)),
+                        encoded ? "used" : "not used", encoded ? h_level_start.size() - 2 : 0,
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            if (encoded) {
+                S.V = Venc;
+                S.nnz = enc_nnz_last;
+            }
+        }
         affinity.sums_stacked(S, d_F);
+        if (encoded) {
+            add_parents();
+            CHECK_CUSPARSE_ERROR(cusparseDestroySpMat(Venc));
+        }
         CHECK_CUDA_ERROR(cudaMemsetAsync(d_w, 0, sizeof(double)*R));
         CHECK_CUDA_ERROR(cudaMemsetAsync(d_G, 0, sizeof(double)*R));
         stacked_stats<<<blocks_sn, threads>>>(d_F, R, d_labels, d_in_v, d_row, d_koff, s, n, d_deg, d_w, d_G);
@@ -510,7 +836,7 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
 
     /* ---- Seed pass: each cluster starts as one point ---- */
     if (seeded) {
-        product_and_stats();
+        product_and_stats(false);   // one-point clusters: nothing to share
         assign();
     }
     match_clusters();
@@ -524,7 +850,7 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
         results[t].n_iter = o.max_iter;
     }
     for (uint64_t iter = 1; iter <= o.max_iter; ++iter) {
-        product_and_stats();
+        product_and_stats(true);
         assign();
         size_t b = temp_bytes;
         CHECK_CUDA_ERROR(cub::DeviceSegmentedReduce::Sum(d_temp, b, d_mins, d_cost, static_cast<int>(s),
@@ -568,7 +894,7 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     /* ---- ncut: exact objective and cut of the final labels (all instances) ---- */
     if (o.ncut) {
         std::fill(in_v.begin(), in_v.end(), 1);
-        product_and_stats();
+        product_and_stats(true);
         std::vector<double> h_w(R), h_G(R);
         CHECK_CUDA_ERROR(cudaMemcpy(h_w.data(), d_w, sizeof(double)*R, cudaMemcpyDeviceToHost));
         CHECK_CUDA_ERROR(cudaMemcpy(h_G.data(), d_G, sizeof(double)*R, cudaMemcpyDeviceToHost));
@@ -621,5 +947,17 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     CHECK_CUDA_ERROR(cudaFree(d_best));
     CHECK_CUDA_ERROR(cudaFree(d_best_count));
     CHECK_CUDA_ERROR(cudaFree(d_map));
+    CHECK_CUDA_ERROR(cudaFree(d_PO));
+    CHECK_CUDA_ERROR(cudaFreeHost(h_PO));
+    CHECK_CUDA_ERROR(cudaFree(d_tcount));
+    CHECK_CUDA_ERROR(cudaFree(d_toff));
+    CHECK_CUDA_ERROR(cudaFree(d_tkeys));
+    CHECK_CUDA_ERROR(cudaFree(d_tkeys_sorted));
+    CHECK_CUDA_ERROR(cudaFree(d_tpay));
+    CHECK_CUDA_ERROR(cudaFree(d_tpay_sorted));
+    CHECK_CUDA_ERROR(cudaFree(d_tcols));
+    CHECK_CUDA_ERROR(cudaFree(d_tvals));
+    CHECK_CUDA_ERROR(cudaFree(d_trowptr));
+    CHECK_CUDA_ERROR(cudaFree(d_tree));
     return results;
 }

@@ -48,6 +48,12 @@ struct StackedOptions
     float tol = 1e-4f;
     bool check_converged = true;
     bool match = true;            // renumber clusters to match the reference instance
+    /* Tree (delta) encoding of V: a row is stored as the difference to a parent
+     * row (minimum spanning tree over the rows, built in each iteration), and
+     * the parent results are added after the product. Only for affinities that
+     * are linear in V (not FlashKKM), and R^2 <= 2^26. An iteration uses it
+     * only if the encoded V has fewer than 0.9 times the nonzeros. */
+    bool tree = false;
 };
 
 /* Initial clusters: either labels (s x n, instance-major, values in [0, k_t)),

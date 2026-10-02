@@ -46,6 +46,8 @@ struct Options
     std::vector<int32_t> seed_points;    // given seed points (k_t per run, run after run) instead of random ones
     bool match_clusters = true;          // stacked runs: renumber clusters to match a reference run
     bool force_stacked = false;          // use the stacked code also for one run (for benchmarks)
+    std::string stacked_encoding = "plain";  // experimental: "tree" stores rows of V as differences to parent rows
+                                             // (not for FlashKKM)
     /* Standard k-means (fit_kmeans*) */
     std::string precision = "tf32";      // dense points: "tf32", "fp32", or "fp16" (FP16 inputs, FP32 accumulation)
     std::string v_format = "auto";       // cluster indicator V in the update: "auto", "dense", "sparse"

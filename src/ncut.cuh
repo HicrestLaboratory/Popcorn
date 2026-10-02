@@ -55,6 +55,9 @@ class AffinitySums
      * the columns of the rows of the instances in V must be set. The object
      * must have been created with k = R. */
     virtual void sums_stacked(const StackedV& V, float * d_F) = 0;
+    /* True if sums_stacked uses V only through a product linear in V (then V
+     * may have values other than 1, for example the tree encoding) */
+    virtual bool linear_in_v() const { return true; }
 };
 
 /* A = kappa(X X^T) from points (row-major n x d, host; z-score normalized if

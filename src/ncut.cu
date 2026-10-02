@@ -618,6 +618,8 @@ class FlashAffinity : public AffinitySums
      * counted; separate: n_blocks + k_t / FLASH_WINDOW per instance) and
      * alpha / beta = POPCORN_FLASH_WINDOW_COST (cost of one window in features
      * of the first GEMM). POPCORN_FLASH_STACKED_LOG=1 prints the choice. */
+    bool linear_in_v() const override { return false; }   // uses the labels, not V
+
     void sums_stacked(const StackedV& S, float * d_F) override
     {
         if (k != S.R + 1) {

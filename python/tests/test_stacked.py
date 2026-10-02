@@ -244,3 +244,29 @@ def test_popcorn_fp16_stacked(digits, digits_z):
         ref, score = ref_kkm(K, 10, 5, init=init[t])
         assert n_differ_matched(est.run_labels_[t], ref) <= MAX_DIFFER
         assert est.run_scores_[t] == pytest.approx(score, rel=1e-3)
+
+
+def test_tree_encoding_matches_plain(digits, digits_z, knn_graph):
+    """stacked_encoding="tree" (rows of V as differences to parent rows) gives the
+    same runs as the plain stacked V, for each input that uses V (not FlashKKM)"""
+    from popcorn import _popcorn
+    K = kernel_matrix(digits_z, digits_z, "gaussian")
+    init = np.stack([nearest_seed_kkm(K, s) for s in seed_points([10] * 4, 9)]).astype(np.int32)
+    base = dict(max_iter=8, tol=1e-4, check_convergence=False, device=0, init_labels=init)
+    X64 = digits.astype(np.float64)
+    cases = [
+        ("dense points", lambda st: _popcorn.fit(digits, 10, algorithm="popcorn", kernel="gaussian", gamma=-1.0,
+                                                  coef0=1.0, degree=2, zscore=True, fp16=False, stacked=st, **base)),
+        ("precomputed", lambda st: _popcorn.fit_precomputed(K.astype(np.float32), 10, stacked=st, **base)),
+        ("sparse kernel", lambda st: _popcorn.fit_precomputed_sparse(
+            knn_graph.indptr.astype(np.int64), knn_graph.indices, knn_graph.data, 10, stacked=st, **base)),
+        ("ncut linear", lambda st: _popcorn.fit_ncut(digits, 10, algorithm="popcorn", affinity="linear", gamma=-1.0,
+                                                     coef0=1.0, degree=2, sigma=0.0, zscore=False, fp16=False,
+                                                     stacked=st, **base)),
+    ]
+    for name, f in cases:
+        plain = f(dict(n_runs=4))
+        tree = f(dict(n_runs=4, encoding="tree"))
+        for t in range(4):
+            assert n_differ_matched(tree["run_labels"][t], plain["run_labels"][t]) <= 2, name
+            assert tree["run_score"][t] == pytest.approx(plain["run_score"][t], rel=1e-5), name
