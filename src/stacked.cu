@@ -325,9 +325,10 @@ __global__ void boruvka_min_edges(const uint32_t * W, const int32_t * comp, cons
  * root), records that edge, then pointer jumping gives the new component of
  * every node. A round with no best edges changes nothing. */
 __global__ void boruvka_merge(int32_t * comp, int32_t * hook, unsigned long long * best, const uint32_t N,
-                              int32_t * edges, int32_t * n_edges)
+                              int32_t * edges, int32_t * n_edges, int32_t * err)
 {
     __shared__ int changed;
+    __shared__ int steps;
     for (uint32_t c = threadIdx.x; c < N; c += blockDim.x) {
         hook[c] = c;
         if (comp[c] == static_cast<int32_t>(c) && best[c] != ULLONG_MAX) {
@@ -352,11 +353,18 @@ __global__ void boruvka_merge(int32_t * comp, int32_t * hook, unsigned long long
             edges[2*pos + 1] = static_cast<int32_t>(e % N);
         }
     }
+    if (threadIdx.x == 0) {
+        steps = 0;
+    }
     __syncthreads();
+    /* Pointer jumping. The hooks form a forest (unique keys), so at most
+     * log2(N) + 1 steps are needed; the bound turns a broken invariant into
+     * an error instead of an endless loop. */
     do {
         __syncthreads();
         if (threadIdx.x == 0) {
             changed = 0;
+            steps += 1;
         }
         __syncthreads();
         for (uint32_t c = threadIdx.x; c < N; c += blockDim.x) {
@@ -368,7 +376,10 @@ __global__ void boruvka_merge(int32_t * comp, int32_t * hook, unsigned long long
             }
         }
         __syncthreads();
-    } while (changed);
+    } while (changed && steps < 64);
+    if (threadIdx.x == 0 && changed) {
+        *err = 1;
+    }
     for (uint32_t i = threadIdx.x; i < N; i += blockDim.x) {
         comp[i] = hook[comp[i]];
         best[i] = ULLONG_MAX;
@@ -383,7 +394,7 @@ __global__ void boruvka_merge(int32_t * comp, int32_t * hook, unsigned long long
 __global__ void tree_root(const uint32_t * W, const int32_t * edges, const int32_t * n_edges, const char * in_v,
                           const int32_t * row_run, const uint32_t R, int32_t * adj_ptr, int32_t * adj,
                           int32_t * depth, int32_t * parent, int32_t * child_ptr, int32_t * child,
-                          int32_t * lv_rows, int32_t * lv_par, long long * hdr)
+                          int32_t * lv_rows, int32_t * lv_par, long long * hdr, const int32_t * err)
 {
     const uint32_t N = R + 1;
     const int32_t E = *n_edges;
@@ -459,7 +470,44 @@ __global__ void tree_root(const uint32_t * W, const int32_t * edges, const int32
             level = L + 1;
         }
         __syncthreads();
-    } while (changed);
+    } while (changed && level <= static_cast<int>(N));
+    /* Invariants: one edge per active row (a spanning tree of the active rows
+     * and the root), every active row reached, BFS finished. hdr[R + 2] = error
+     * code (0: none; 1: pointer jumping did not finish; 2: BFS did not finish;
+     * 3: wrong number of edges; 4: active row not reached). */
+    __shared__ int n_active;
+    __shared__ int unreached;
+    if (threadIdx.x == 0) {
+        n_active = 0;
+        unreached = 0;
+    }
+    __syncthreads();
+    for (uint32_t r = threadIdx.x; r < R; r += blockDim.x) {
+        if (in_v[row_run[r]]) {
+            atomicAdd(&n_active, 1);
+            if (depth[r] < 0) {
+                atomicAdd(&unreached, 1);
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        long long code = *err;
+        if (code == 0 && changed) {
+            code = 2;
+        }
+        if (code == 0 && E != n_active) {
+            code = 3;
+        }
+        if (code == 0 && unreached != 0) {
+            code = 4;
+        }
+        hdr[R + 2] = code;
+    }
+    __syncthreads();
+    if (hdr[R + 2] != 0) {
+        return;
+    }
     /* encoded nonzeros; depth of a row = BFS depth - 1 (0: full row) */
     for (uint32_t r = threadIdx.x; r < R; r += blockDim.x) {
         if (in_v[row_run[r]] && depth[r] > 0) {
@@ -777,7 +825,7 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
         CHECK_CUDA_ERROR(cudaMalloc(&d_comp, sizeof(int32_t)*(R + 1)));
         CHECK_CUDA_ERROR(cudaMalloc(&d_hook, sizeof(int32_t)*(R + 1)));
         CHECK_CUDA_ERROR(cudaMalloc(&d_tbest, sizeof(unsigned long long)*(R + 1)));
-        CHECK_CUDA_ERROR(cudaMalloc(&d_edges, sizeof(int32_t)*(2*R + 1)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_edges, sizeof(int32_t)*(2*R + 2)));   // edges, count, error flag
         CHECK_CUDA_ERROR(cudaMalloc(&d_adj, sizeof(int32_t)*(2*R + 3 + 2*R + R + 1 + R + 2)));
         CHECK_CUDA_ERROR(cudaMalloc(&d_hdr, sizeof(long long)*(R + 3)));
         CHECK_CUDA_ERROR(cudaMallocHost(&h_hdr, sizeof(long long)*(R + 3)));
@@ -875,14 +923,14 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
             d_PO, d_rowptr, d_tree + 3*R + 1, d_tree + 7*R + 1, d_in_v, R, d_W);
         iota_nodes<<<(N + threads - 1)/threads, threads>>>(d_comp, N);
         CHECK_CUDA_ERROR(cudaMemsetAsync(d_tbest, 0xff, sizeof(unsigned long long)*N));
-        CHECK_CUDA_ERROR(cudaMemsetAsync(d_edges + 2*R, 0, sizeof(int32_t)));
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_edges + 2*R, 0, 2*sizeof(int32_t)));
         int rounds = 1;
         while ((1u << rounds) < N) {
             ++rounds;
         }
         for (int round = 0; round <= rounds; ++round) {
             boruvka_min_edges<<<N, 256>>>(d_W, d_comp, N, d_tbest);
-            boruvka_merge<<<1, 1024>>>(d_comp, d_hook, d_tbest, N, d_edges, d_edges + 2*R);
+            boruvka_merge<<<1, 1024>>>(d_comp, d_hook, d_tbest, N, d_edges, d_edges + 2*R, d_edges + 2*R + 1);
         }
         int32_t * d_parent = d_tree;
         int32_t * d_child_ptr = d_tree + R;
@@ -891,8 +939,14 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
         int32_t * d_adj_list = d_adj + 2*R + 3;             // 2 R
         int32_t * d_depth = d_adj + 4*R + 3;                // R + 1
         tree_root<<<1, 1024>>>(d_W, d_edges, d_edges + 2*R, d_in_v, d_tree + 3*R + 1, R, d_adj_ptr, d_adj_list,
-                               d_depth, d_parent, d_child_ptr, d_child, d_tree + 5*R + 1, d_tree + 6*R + 1, d_hdr);
+                               d_depth, d_parent, d_child_ptr, d_child, d_tree + 5*R + 1, d_tree + 6*R + 1, d_hdr,
+                               d_edges + 2*R + 1);
         CHECK_CUDA_ERROR(cudaMemcpy(h_hdr, d_hdr, sizeof(long long)*(R + 3), cudaMemcpyDeviceToHost));
+        if (h_hdr[R + 2] != 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "tree encoding: spanning tree check failed (code %lld)", h_hdr[R + 2]);
+            throw std::runtime_error(msg);
+        }
         const int64_t enc_nnz = h_hdr[0];
         const int levels = static_cast<int>(h_hdr[1]);
         enc_nnz_last = enc_nnz;
