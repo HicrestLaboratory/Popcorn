@@ -79,10 +79,48 @@ class FlashKmeans
                                       const int32_t * d_all_labels, const uint32_t * h_ks, const uint32_t * h_koff,
                                       const int32_t * h_row, float * d_F, bool count_only = false);
 
+    /* Stacked runs, delta mode: d_F(a, row) += sign * K(a, p) for the M pairs
+     * (row, point p) sorted by row (cross mode of the fused kernel: all points
+     * in input order x the listed points). d_F: n_pad x R row-major, input
+     * order. max_entries: largest M (buffers, allocated on the first call). */
+    void stacked_delta(const int32_t * d_rows_sorted, const int32_t * d_points, int M, bool plus, float * d_F,
+                       uint32_t R, size_t max_entries);
+
     int blocks() const { return n_blocks; }
     int padded_features() const { return d_pad; }
 
+    /* Experimental delta-V mode. run() keeps F = K Z^T for the 0/1 indicator
+     * Z (unnormalized, in d_E). When at most threshold*n points changed
+     * cluster, only the columns of K of these points are computed (cross
+     * mode of the fused kernel: all points x moved points) and
+     * F += K (Z_new - Z_old)^T; the points are not sorted again. Otherwise
+     * the points are sorted and F comes from a full pass. refresh > 0: a full
+     * pass after refresh delta updates in a row. check: after the last
+     * iteration, compare F to a full pass (delta_error, delta_scale). */
+    struct DeltaOptions
+    {
+        bool enabled = false;
+        float threshold = 0.25f;
+        uint32_t refresh = 0;
+        bool check = false;
+    };
+    void set_delta(const DeltaOptions& options) { delta = options; }
+    void set_record_times(const bool record) { record_times = record; }
+
+    /* Per iteration (run() with record_times or delta mode): seconds (with a
+     * device synchronization at the end), points that changed cluster, and
+     * 1 if the iteration used a delta update */
+    std::vector<double> iter_seconds;
+    std::vector<uint32_t> iter_moved;
+    std::vector<uint8_t> iter_delta;
+    double delta_error = 0.0;            // check: max |F - F_full|
+    double delta_scale = 0.0;            // check: max |F_full|
+
   private:
+    DeltaOptions delta;
+    bool record_times = false;
+    uint64_t run_delta(uint64_t maxiter, bool check_converged);
+
     const size_t n;
     const uint32_t d, k;
     const float tol;
@@ -136,6 +174,18 @@ class FlashKmeans
 
     /* Sort the points by d_labels (labels of the current sorted order) */
     void sort_by_labels();
+
+    /* stacked_delta buffers (allocated on the first call) */
+    int sd_cap_pad = 0;
+    uint32_t sd_R = 0;
+    void * d_sd_P = nullptr;           // sd_cap_pad x d_pad
+    float * d_sd_sqnorms = nullptr;    // sd_cap_pad
+    int32_t * d_sd_clusters = nullptr; // sd_cap_pad
+    int32_t * d_sd_cfirst = nullptr;
+    int32_t * d_sd_clast = nullptr;
+    FlashWorkItem * d_sd_work = nullptr;
+    float * d_sd_plus = nullptr;       // R values +1
+    float * d_sd_minus = nullptr;      // R values -1
 
     /* stacked_sums buffers (allocated on the first call) */
     uint32_t st_s = 0, st_R = 0;

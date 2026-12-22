@@ -566,6 +566,52 @@ __global__ void tree_root(const uint32_t * W, const int32_t * edges, const int32
     }
 }
 
+/* Delta mode: pair i = t*n + a of an instance in V changed cluster */
+struct StackedMovedOp
+{
+    const int32_t * labels;
+    const int32_t * prev;
+    const char * in_v;
+    const size_t n;
+
+    __host__ __device__
+    bool operator()(const int32_t i) const
+    {
+        return in_v[static_cast<size_t>(i) / n] && labels[i] != prev[i];
+    }
+};
+
+/* Sort keys of the 2M entries of V_new - V_old: entry e < M is +1 in the new
+ * row of pair moved[e] (key: the row), entry M + e is -1 in its old row (key:
+ * R + row), so that the sorted list is the +1 entries by row, then the -1
+ * entries by row */
+__global__ void stacked_delta_keys(const int32_t * moved, const int32_t * labels, const int32_t * prev,
+                                   const int32_t * row, const uint32_t * koff, const size_t n, const uint32_t R,
+                                   int32_t * keys, const int32_t M)
+{
+    const int32_t e = threadIdx.x + blockIdx.x*blockDim.x;
+    if (e < M) {
+        const int32_t i = moved[e];
+        const uint32_t t = static_cast<size_t>(i) / n;
+        keys[e] = row[koff[t] + labels[i]];
+        keys[M + e] = static_cast<int32_t>(R) + row[koff[t] + prev[i]];
+    }
+}
+
+/* Row and column (point) of each sorted entry */
+__global__ void stacked_delta_entries(const int32_t * sorted_keys, const int32_t * sorted_ids, const int32_t * moved,
+                                      const size_t n, const uint32_t R, const int32_t M, int32_t * rows,
+                                      int32_t * cols)
+{
+    const int32_t x = threadIdx.x + blockIdx.x*blockDim.x;
+    if (x < 2*M) {
+        const int32_t key = sorted_keys[x];
+        const int32_t e = sorted_ids[x];
+        rows[x] = (key >= static_cast<int32_t>(R)) ? key - static_cast<int32_t>(R) : key;
+        cols[x] = static_cast<int32_t>(static_cast<size_t>(moved[(e < M) ? e : e - M]) % n);
+    }
+}
+
 __global__ void unpack_entries(const int64_t * pay, int32_t * cols, float * vals, const size_t count)
 {
     const size_t i = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
@@ -756,7 +802,8 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     CHECK_CUDA_ERROR(cudaMalloc(&d_colind, sizeof(int32_t)*sn));
     CHECK_CUDA_ERROR(cudaMalloc(&d_ones, sizeof(float)*sn));
     CHECK_CUDA_ERROR(cudaMalloc(&d_rowptr, sizeof(int32_t)*(R + 1)));
-    CHECK_CUDA_ERROR(cudaMalloc(&d_F, sizeof(float)*n*R));
+    /* 128 more rows: the FlashKKM delta pass writes whole blocks of points */
+    CHECK_CUDA_ERROR(cudaMalloc(&d_F, sizeof(float)*(n + 128)*R));
     CHECK_CUDA_ERROR(cudaMalloc(&d_w, sizeof(double)*R));
     CHECK_CUDA_ERROR(cudaMalloc(&d_G, sizeof(double)*R));
     CHECK_CUDA_ERROR(cudaMalloc(&d_mins, sizeof(double)*sn));
@@ -783,6 +830,28 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
         CHECK_CUDA_ERROR(cudaMemcpy(d_ones, ones.data(), sizeof(float)*sn, cudaMemcpyHostToDevice));
     }
     CHECK_CUDA_ERROR(cudaMemcpy(d_labels, h_labels.data(), sizeof(int32_t)*sn, cudaMemcpyHostToDevice));
+    /* Delta mode buffers (all allocated here) */
+    const bool delta = o.delta && o.delta_threshold != 0.0f && affinity.delta_capacity(n, s) > 0;
+    const size_t delta_cap = delta ? std::min(affinity.delta_capacity(n, s), sn / 2) : 0;
+    int32_t * d_prev = nullptr;          // s x n: the labels that F holds
+    int32_t * d_moved = nullptr;         // s n
+    int32_t * d_num = nullptr;           // 1
+    int32_t * d_dids = nullptr;          // s n: 0, 1, ...
+    int32_t * d_dids_sorted = nullptr;   // s n
+    int32_t * d_drows = nullptr;         // s n
+    int32_t * d_dcols = nullptr;         // s n
+    int32_t * d_drowptr = nullptr;       // 2 (R + 1)
+    if (delta) {
+        CHECK_CUDA_ERROR(cudaMalloc(&d_prev, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_moved, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_num, sizeof(int32_t)));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_dids, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_dids_sorted, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_drows, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_dcols, sizeof(int32_t)*sn));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_drowptr, sizeof(int32_t)*2*(R + 1)));
+        iota_nodes<<<static_cast<unsigned>((sn + 255)/256), 256>>>(d_dids, static_cast<uint32_t>(sn));
+    }
     CHECK_CUDA_ERROR(cudaMemcpy(d_row, L.row.data(), sizeof(int32_t)*R, cudaMemcpyHostToDevice));
     CHECK_CUDA_ERROR(cudaMemcpy(d_koff, L.koff.data(), sizeof(uint32_t)*s, cudaMemcpyHostToDevice));
     CHECK_CUDA_ERROR(cudaMemcpy(d_ks, L.ks.data(), sizeof(uint32_t)*s, cudaMemcpyHostToDevice));
@@ -859,7 +928,15 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
         CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(nullptr, b4, d_tkeys, d_tkeys_sorted, d_tpay,
                                                          d_tpay_sorted, static_cast<int>(sn), 0, end_bit));
     }
-    const size_t temp_bytes = std::max(std::max(b1, b2), std::max(b3, b4));
+    size_t b5 = 0, b6 = 0;
+    thrust::counting_iterator<int32_t> first32(0);
+    if (delta) {
+        CHECK_CUDA_ERROR(cub::DeviceSelect::If(nullptr, b5, first32, d_moved, d_num, static_cast<int>(sn),
+                                               StackedMovedOp{d_labels, d_prev, d_in_v, n}));
+        CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(nullptr, b6, d_keys, d_keys_sorted, d_dids, d_dids_sorted,
+                                                         static_cast<int>(sn), 0, bits_for(2*R)));
+    }
+    const size_t temp_bytes = std::max(std::max(std::max(b1, b2), std::max(b3, b4)), std::max(b5, b6));
     void * d_temp;
     CHECK_CUDA_ERROR(cudaMalloc(&d_temp, temp_bytes));
 
@@ -1000,8 +1077,63 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     };
 
     /* V from the current labels of the instances in in_v, then F = A V^T and the row statistics */
-    auto product_and_stats = [&](const bool allow_tree) {
+    bool have_F = false;           // delta mode: F and d_prev are valid for the instances in V
+    int32_t last_moved = 0;
+    bool last_delta = false;
+    /* Delta mode: F += A (V_new - V_old)^T if few pairs moved. Returns false if a full product is needed. */
+    auto delta_product = [&]() -> bool {
+        size_t b = temp_bytes;
+        CHECK_CUDA_ERROR(cub::DeviceSelect::If(d_temp, b, first32, d_moved, d_num, static_cast<int>(sn),
+                                               StackedMovedOp{d_labels, d_prev, d_in_v, n}));
+        int32_t M = 0;
+        CHECK_CUDA_ERROR(cudaMemcpy(&M, d_num, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        last_moved = M;
+        uint32_t active = 0;
+        for (uint32_t t = 0; t < s; ++t) {
+            active += in_v[t] ? 1 : 0;
+        }
+        if (static_cast<size_t>(M) > std::min(affinity.delta_max_entries(n, active, o.delta_threshold), delta_cap)) {
+            return false;
+        }
+        if (M > 0) {
+            const unsigned blocks_m = static_cast<unsigned>((2*static_cast<size_t>(M) + threads - 1) / threads);
+            stacked_delta_keys<<<blocks_m, threads>>>(d_moved, d_labels, d_prev, d_row, d_koff, n, R, d_keys, M);
+            b = temp_bytes;
+            CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(d_temp, b, d_keys, d_keys_sorted, d_dids, d_dids_sorted,
+                                                             2*M, 0, bits_for(2*R)));
+            stacked_delta_entries<<<blocks_m, threads>>>(d_keys_sorted, d_dids_sorted, d_moved, n, R, M, d_drows,
+                                                         d_dcols);
+            row_pointers<<<(R + 1 + threads - 1)/threads, threads>>>(d_drows, M, d_drowptr, R);
+            row_pointers<<<(R + 1 + threads - 1)/threads, threads>>>(d_drows + M, M, d_drowptr + R + 1, R);
+            StackedDelta D;
+            D.M = M;
+            D.max_entries = delta_cap;
+            D.d_rows = d_drows;
+            D.d_cols = d_dcols;
+            D.d_rowptr_plus = d_drowptr;
+            D.d_rowptr_minus = d_drowptr + R + 1;
+            D.d_ones = d_ones;
+            D.R = R;
+            D.n = n;
+            affinity.sums_stacked_delta(D, d_F);
+        }
+        return true;
+    };
+
+    auto product_and_stats = [&](const bool allow_tree, const bool allow_delta = false) {
         CHECK_CUDA_ERROR(cudaMemcpy(d_in_v, in_v.data(), s, cudaMemcpyHostToDevice));
+        last_delta = delta && allow_delta && have_F && delta_product();
+        if (last_delta) {
+            CHECK_CUDA_ERROR(cudaMemcpyAsync(d_prev, d_labels, sizeof(int32_t)*sn, cudaMemcpyDeviceToDevice));
+            CHECK_CUDA_ERROR(cudaMemsetAsync(d_w, 0, sizeof(double)*R));
+            CHECK_CUDA_ERROR(cudaMemsetAsync(d_G, 0, sizeof(double)*R));
+            stacked_stats<<<blocks_sn, threads>>>(d_F, R, d_labels, d_in_v, d_row, d_koff, s, n, d_deg, d_w, d_G);
+            return;
+        }
+        if (delta) {
+            CHECK_CUDA_ERROR(cudaMemcpyAsync(d_prev, d_labels, sizeof(int32_t)*sn, cudaMemcpyDeviceToDevice));
+            have_F = allow_delta;   // the seed pass and the final ncut pass do not start delta updates
+        }
         stacked_keys<<<blocks_sn, threads>>>(d_labels, d_in_v, d_row, d_koff, s, n, R, d_keys, d_cols);
         size_t b = temp_bytes;
         CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(d_temp, b, d_keys, d_keys_sorted, d_cols, d_colind,
@@ -1120,8 +1252,9 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     for (uint32_t t = 0; t < s; ++t) {
         results[t].n_iter = o.max_iter;
     }
+    auto iter_start = std::chrono::steady_clock::now();
     for (uint64_t iter = 1; iter <= o.max_iter; ++iter) {
-        product_and_stats(true);
+        product_and_stats(true, true);
         assign();
         size_t b = temp_bytes;
         CHECK_CUDA_ERROR(cub::DeviceSegmentedReduce::Sum(d_temp, b, d_mins, d_cost, static_cast<int>(s),
@@ -1156,10 +1289,25 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
             }
             any = any || !stop;
         }
+        if (o.iter_seconds != nullptr) {
+            CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+            const auto now = std::chrono::steady_clock::now();
+            o.iter_seconds->push_back(std::chrono::duration<double>(now - iter_start).count());
+            if (o.iter_moved != nullptr) {
+                o.iter_moved->push_back(static_cast<uint32_t>(last_delta || have_F ? last_moved : 0));
+            }
+            if (o.iter_delta != nullptr) {
+                o.iter_delta->push_back(last_delta ? 1 : 0);
+            }
+            iter_start = now;
+        }
         if (!any) {
             break;
         }
-        match_clusters();
+        if (!delta) {
+            /* Renumbering changes the rows of V of all points; delta mode keeps the first numbering */
+            match_clusters();
+        }
     }
 
     /* ---- ncut: exact objective and cut of the final labels (all instances) ---- */
@@ -1202,6 +1350,14 @@ std::vector<StackedRunResult> run_stacked(AffinitySums& affinity, const size_t n
     CHECK_CUDA_ERROR(cudaFree(d_ones));
     CHECK_CUDA_ERROR(cudaFree(d_rowptr));
     CHECK_CUDA_ERROR(cudaFree(d_F));
+    CHECK_CUDA_ERROR(cudaFree(d_prev));
+    CHECK_CUDA_ERROR(cudaFree(d_moved));
+    CHECK_CUDA_ERROR(cudaFree(d_num));
+    CHECK_CUDA_ERROR(cudaFree(d_dids));
+    CHECK_CUDA_ERROR(cudaFree(d_dids_sorted));
+    CHECK_CUDA_ERROR(cudaFree(d_drows));
+    CHECK_CUDA_ERROR(cudaFree(d_dcols));
+    CHECK_CUDA_ERROR(cudaFree(d_drowptr));
     CHECK_CUDA_ERROR(cudaFree(d_w));
     CHECK_CUDA_ERROR(cudaFree(d_G));
     CHECK_CUDA_ERROR(cudaFree(d_mins));

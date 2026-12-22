@@ -115,7 +115,41 @@ class Kmeans {
     /* Cluster label of each point after run() */
     inline const std::vector<uint32_t>& get_labels() const {return h_points_clusters;}
 
+    /* Experimental delta-V mode. run() keeps F = B Z^T for the 0/1 indicator
+     * Z (unnormalized) and, when at most threshold*n points changed cluster,
+     * updates it with F += B (Z_new - Z_old)^T: one SpMM with two nonzeros
+     * (+1, -1) per moved point instead of n nonzeros. 1/|c| is applied
+     * afterwards. refresh > 0: a full product after refresh delta updates in
+     * a row. check: after the last iteration, compare F to a full product
+     * (delta_error, delta_scale). record_labels: keep the labels of every
+     * iteration (iter_labels). */
+    struct DeltaOptions
+    {
+        bool enabled = false;
+        float threshold = 0.5f;
+        uint32_t refresh = 0;
+        bool check = false;
+        bool record_labels = false;
+    };
+    void set_delta(const DeltaOptions& options) { delta = options; }
+    /* Called by run() in delta mode. Public: nvcc does not allow device lambdas in private members. */
+    uint64_t run_delta(uint64_t maxiter, bool check_converged);
+    void set_record_times(const bool record) { record_times = record; }
+
+    /* Per iteration (run() with record_times or delta mode): seconds (with a
+     * device synchronization at the end), points that changed cluster, and
+     * 1 if the iteration used a delta update */
+    std::vector<double> iter_seconds;
+    std::vector<uint32_t> iter_moved;
+    std::vector<uint8_t> iter_delta;
+    std::vector<int32_t> iter_labels;    // record_labels: iterations x n
+    double delta_error = 0.0;            // check: max |F - F_full|
+    double delta_scale = 0.0;            // check: max |F_full|
+
   private:
+    DeltaOptions delta;
+    bool record_times = false;
+
     const size_t n;
     const uint32_t d, k;
     const float tol;

@@ -247,6 +247,36 @@ class DenseAffinity : public AffinitySums
         product(S.V, d_F);
     }
 
+    size_t delta_capacity(const size_t n_, const uint32_t s_) const override { return n_*s_/2; }
+
+    /* Delta update if at most threshold*active*n pairs moved (default 0.5:
+     * the difference has at most as many nonzeros as V) */
+    size_t delta_max_entries(const size_t n_, const uint32_t active, const float threshold) const override
+    {
+        const double t = (threshold >= 0.0f) ? std::min(threshold, 0.5f) : 0.5;
+        return static_cast<size_t>(t*static_cast<double>(active)*static_cast<double>(n_));
+    }
+
+    void sums_stacked_delta(const StackedDelta& D, float * d_F) override
+    {
+        for (int half = 0; half < 2; ++half) {
+            cusparseSpMatDescr_t Vd;
+            CHECK_CUSPARSE_ERROR(cusparseCreateCsr(&Vd, k, n, D.M,
+                                                   const_cast<int32_t*>(half == 0 ? D.d_rowptr_plus : D.d_rowptr_minus),
+                                                   const_cast<int32_t*>(D.d_cols + (half == 0 ? 0 : D.M)),
+                                                   const_cast<float*>(D.d_ones),
+                                                   CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                                                   CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F));
+            cusparseDnMatDescr_t B, C;
+            CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&B, n, n, n, d_A, CUDA_R_32F, CUSPARSE_ORDER_ROW));
+            CHECK_CUSPARSE_ERROR(cusparseCreateDnMat(&C, k, n, k, d_F, CUDA_R_32F, CUSPARSE_ORDER_COL));
+            spmm(cusparse, Vd, B, C, d_buf, buf_bytes, CUSPARSE_SPMM_CSR_ALG2, half == 0 ? 1.0f : -1.0f, 1.0f);
+            CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(B));
+            CHECK_CUSPARSE_ERROR(cusparseDestroyDnMat(C));
+            CHECK_CUSPARSE_ERROR(cusparseDestroySpMat(Vd));
+        }
+    }
+
     void degrees(float * d_deg) override
     {
         float * d_ones;
@@ -620,6 +650,26 @@ class FlashAffinity : public AffinitySums
      * of the first GEMM). POPCORN_FLASH_STACKED_LOG=1 prints the choice. */
     bool linear_in_v() const override { return false; }   // uses the labels, not V
 
+    /* Delta update: the K columns of all moved (instance, point) pairs are
+     * computed (no sharing between instances), two times (+1 and -1). A pass
+     * for one instance computes n/2 columns one time, so n/4 pairs cost about
+     * one such pass. Default limit: n/4 pairs times the cost estimate of the
+     * last full pass in passes for one instance (shared pass: its windows),
+     * and at most n pairs (size of the point buffer). threshold >= 0: that
+     * fraction of n in place of the estimate. */
+    size_t delta_max_entries(const size_t n_, const uint32_t, const float threshold) const override
+    {
+        const double t = (threshold >= 0.0f) ? threshold : 0.25*full_cost_ratio;
+        return static_cast<size_t>(std::min(t, 1.0)*static_cast<double>(n_));
+    }
+    size_t delta_capacity(const size_t n_, const uint32_t) const override { return n_; }
+
+    void sums_stacked_delta(const StackedDelta& D, float * d_F) override
+    {
+        km.stacked_delta(D.d_rows, D.d_cols, D.M, true, d_F, D.R, D.max_entries);
+        km.stacked_delta(D.d_rows + D.M, D.d_cols + D.M, D.M, false, d_F, D.R, D.max_entries);
+    }
+
     void sums_stacked(const StackedV& S, float * d_F) override
     {
         if (k != S.R + 1) {
@@ -675,6 +725,20 @@ class FlashAffinity : public AffinitySums
         }
         const std::vector<int64_t> w = km.stacked_sums(groups, S.s, S.R, S.d_labels, S.h_ks, S.h_koff, S.h_row,
                                                        d_F);
+        {
+            /* Cost of this full pass relative to a pass for one instance (same estimate as above), for the
+             * delta limit */
+            const char * wc = getenv("POPCORN_FLASH_WINDOW_COST");
+            const double window_cost = (wc != nullptr) ? atof(wc) : WINDOW_COST;
+            const double nb = km.blocks();
+            const double d_pad = km.padded_features();
+            double windows = 0.0;
+            for (const int64_t x : w) {
+                windows += static_cast<double>(x);
+            }
+            const double one = d_pad + 2.0*window_cost*(nb + std::ceil(static_cast<double>(S.h_ks[inst[0]]) / FLASH_WINDOW))/nb;
+            full_cost_ratio = (groups.size()*d_pad + 2.0*window_cost*windows/nb) / one;
+        }
         if (getenv("POPCORN_FLASH_STACKED_LOG") != nullptr) {
             int64_t total = 0;
             for (const int64_t x : w) {
@@ -709,6 +773,7 @@ class FlashAffinity : public AffinitySums
     }
 
   private:
+    double full_cost_ratio = 1.0;   // see delta_max_entries
     static FlashKernelParams flash_params(const Kmeans::Kernel kernel, const KernelParams& p)
     {
         FlashKernelParams f;

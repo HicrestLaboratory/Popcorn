@@ -102,9 +102,9 @@ class Indicator
 
 /* C = V B with cuSPARSE SpMM */
 inline void spmm(cusparseHandle_t handle, cusparseSpMatDescr_t V, cusparseDnMatDescr_t B, cusparseDnMatDescr_t C,
-          void *& d_buf, size_t& buf_bytes, const cusparseSpMMAlg_t alg = CUSPARSE_SPMM_ALG_DEFAULT)
+          void *& d_buf, size_t& buf_bytes, const cusparseSpMMAlg_t alg = CUSPARSE_SPMM_ALG_DEFAULT,
+          const float one = 1.0f, const float zero = 0.0f)   // C = one * V B + zero * C
 {
-    const float one = 1.0f, zero = 0.0f;
     size_t need = 0;
     CHECK_CUSPARSE_ERROR(cusparseSpMM_bufferSize(handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
                                                  CUSPARSE_OPERATION_NON_TRANSPOSE, &one, V, B, &zero, C,

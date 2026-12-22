@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <cmath>
 #include <cstdio>
@@ -8,6 +9,9 @@
 #include <cuda_fp16.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
+#include <thrust/execution_policy.h>
+#include <thrust/functional.h>
+#include <thrust/transform_reduce.h>
 
 #include "../cuda_utils.cuh"
 #include "../include/colors.h"
@@ -299,6 +303,113 @@ __global__ void stacked_scatter(const float * E, const int32_t * perm, const int
     }
 }
 
+/* ---- delta-V mode ---- */
+
+/* Sorted position p changed cluster */
+struct FlashMovedOp
+{
+    const int32_t * a;
+    const int32_t * b;
+
+    __host__ __device__
+    bool operator()(const int32_t p) const
+    {
+        return a[p] != b[p];
+    }
+};
+
+/* D(p, c) = -2 F(p, c)/|c| + c~_c; empty clusters are never selected */
+struct DeltaDistanceOp
+{
+    const float * F;
+    const float * inv_len;
+    const float * ctilde;
+    const uint32_t * clusters_len;
+    const flash_index_t k_pad;
+
+    __host__ __device__
+    float operator()(const flash_index_t idx) const
+    {
+        const int c = idx % k_pad;
+        return (clusters_len[c] == 0) ? INFINITY : -2.0f*F[idx]*inv_len[c] + ctilde[c];
+    }
+};
+
+struct FlashAbsDiffOp
+{
+    const float * a;
+    const float * b;
+
+    __host__ __device__
+    double operator()(const size_t idx) const
+    {
+        return fabs(static_cast<double>(a[idx]) - static_cast<double>(b[idx]));
+    }
+};
+
+struct FlashAbsOp
+{
+    const float * a;
+
+    __host__ __device__
+    double operator()(const size_t idx) const
+    {
+        return fabs(static_cast<double>(a[idx]));
+    }
+};
+
+/* keys[e] = labels[moved[e]] */
+__global__ void delta_gather_keys(const int32_t * moved, const int32_t * labels, int32_t * keys, const int m)
+{
+    const int e = threadIdx.x + blockIdx.x*blockDim.x;
+    if (e < m) {
+        keys[e] = labels[moved[e]];
+    }
+}
+
+/* Rows of the moved points, sorted by key: Pd(s) = P(pos[s]), with norms and
+ * clusters; clusters -1 for the padding s >= m (row_vecs 16-byte vectors per row) */
+__global__ void delta_gather_points(const int32_t * pos, const int32_t * sorted_keys,
+                                    const uint4 * P, uint4 * Pd, const float * sqnorms, float * sqnorms_d,
+                                    int32_t * clusters_d, const int m, const int m_pad, const int row_vecs)
+{
+    const size_t idx = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    const size_t s = idx / row_vecs;
+    const int f = idx % row_vecs;
+    if (s < static_cast<size_t>(m)) {
+        const int32_t src = pos[s];
+        Pd[s*row_vecs + f] = P[static_cast<size_t>(src)*row_vecs + f];
+        if (f == 0) {
+            sqnorms_d[s] = sqnorms[src];
+            clusters_d[s] = sorted_keys[s];
+        }
+    } else if (s < static_cast<size_t>(m_pad) && f == 0) {
+        clusters_d[s] = -1;
+    }
+}
+
+/* c~_c += F(p, c(p))/|c|^2 */
+__global__ void delta_accumulate_ctilde(const float * F, const int32_t * clusters, const float * inv_len,
+                                        float * ctilde, const size_t n, const int k_pad)
+{
+    const size_t p = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    if (p < n) {
+        const int c = clusters[p];
+        atomicAdd(ctilde + c, F[p*k_pad + c]*inv_len[c]*inv_len[c]);
+    }
+}
+
+/* Fin(perm[s], c) = F(s, c) for all k_pad columns */
+__global__ void delta_unsort(const float * F, const int32_t * perm, float * Fin, const size_t n, const int k_pad)
+{
+    const size_t idx = threadIdx.x + static_cast<size_t>(blockIdx.x)*blockDim.x;
+    const size_t s = idx / k_pad;
+    const int c = idx % k_pad;
+    if (s < n) {
+        Fin[static_cast<size_t>(perm[s])*k_pad + c] = F[idx];
+    }
+}
+
 /* All pairs of blocks i <= j, in items of at most FLASH_PAIRS column blocks */
 std::vector<FlashWorkItem> make_work(const int n_blocks)
 {
@@ -493,6 +604,14 @@ FlashKmeans::FlashKmeans(const size_t _n, const uint32_t _d, const uint32_t _k, 
 FlashKmeans::~FlashKmeans()
 {
     /* No error checks: a destructor must not throw */
+    cudaFree(d_sd_P);
+    cudaFree(d_sd_sqnorms);
+    cudaFree(d_sd_clusters);
+    cudaFree(d_sd_cfirst);
+    cudaFree(d_sd_clast);
+    cudaFree(d_sd_work);
+    cudaFree(d_sd_plus);
+    cudaFree(d_sd_minus);
     cudaFree(d_st_rows);
     cudaFree(d_st_lrow);
     cudaFree(d_st_grow);
@@ -549,6 +668,12 @@ void FlashKmeans::sort_by_labels()
 
 uint64_t FlashKmeans::run(uint64_t maxiter, bool check_converged)
 {
+    if (delta.enabled) {
+        return run_delta(maxiter, check_converged);
+    }
+    iter_seconds.clear();
+    auto iter_start = std::chrono::high_resolution_clock::now();
+
     uint64_t converged = maxiter;
     uint64_t iter = 0;
 
@@ -589,6 +714,13 @@ uint64_t FlashKmeans::run(uint64_t maxiter, bool check_converged)
         cost = static_cast<float>(h_cost);
         score = h_cost + kernel_diag_sum;
 
+        if (record_times) {
+            CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+            const auto now = std::chrono::high_resolution_clock::now();
+            iter_seconds.push_back(std::chrono::duration<double>(now - iter_start).count());
+            iter_start = now;
+        }
+
         if (iter == maxiter) {
             break;
         }
@@ -613,6 +745,246 @@ uint64_t FlashKmeans::run(uint64_t maxiter, bool check_converged)
             points[i]->setCluster(h_labels[i]);
         }
     }
+
+    return converged;
+}
+
+
+uint64_t FlashKmeans::run_delta(uint64_t maxiter, bool check_converged)
+{
+    if (!(delta.threshold >= 0.0f && delta.threshold <= 0.5f)) {
+        throw std::invalid_argument("delta threshold must be in [0, 0.5]");
+    }
+    iter_seconds.clear();
+    iter_moved.clear();
+    iter_delta.clear();
+    auto iter_start = std::chrono::high_resolution_clock::now();
+
+    uint64_t converged = maxiter;
+    uint64_t iter = 0;
+
+    float * const d_F = d_E;   // n_pad x k_pad, F = K Z^T, rows in the order of the last full pass
+
+    /* ---- Buffers, all allocated here ---- */
+    const int max_moved = static_cast<int>(static_cast<double>(delta.threshold)*n);
+    const int cap_pad = std::max(round_up(static_cast<size_t>(max_moved), FLASH_B), FLASH_B);
+    const int cap_blocks = cap_pad / FLASH_B;
+    const size_t max_work = static_cast<size_t>(n_blocks)*((cap_blocks + FLASH_PAIRS - 1)/FLASH_PAIRS);
+    int32_t * d_f_labels;      // n_pad: the labels that F holds (sorted order, -1 for padded points)
+    int32_t * d_moved;         // n
+    int32_t * d_num;           // 1
+    int32_t * d_dkeys;         // cap_pad
+    int32_t * d_dkeys_sorted;  // cap_pad
+    int32_t * d_dpos;          // cap_pad
+    void * d_Pd;               // cap_pad x d_pad: the moved points
+    float * d_sqnorms_d;       // cap_pad
+    int32_t * d_clusters_d;    // cap_pad
+    int32_t * d_cfirst_d;      // cap_blocks
+    int32_t * d_clast_d;       // cap_blocks
+    FlashWorkItem * d_work_d;  // max_work
+    float * d_plus;            // k_pad values +1
+    float * d_minus;           // k_pad values -1
+    CHECK_CUDA_ERROR(cudaMalloc(&d_f_labels, sizeof(int32_t)*n_pad));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_moved, sizeof(int32_t)*n));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_num, sizeof(int32_t)));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_dkeys, sizeof(int32_t)*cap_pad));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_dkeys_sorted, sizeof(int32_t)*cap_pad));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_dpos, sizeof(int32_t)*cap_pad));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_Pd, elem_bytes*cap_pad*d_pad));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_sqnorms_d, sizeof(float)*cap_pad));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_clusters_d, sizeof(int32_t)*cap_pad));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_cfirst_d, sizeof(int32_t)*cap_blocks));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_clast_d, sizeof(int32_t)*cap_blocks));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_work_d, sizeof(FlashWorkItem)*max_work));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_plus, sizeof(float)*k_pad));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_minus, sizeof(float)*k_pad));
+    /* Zero: the padding rows of the last block must hold finite values */
+    CHECK_CUDA_ERROR(cudaMemset(d_Pd, 0, elem_bytes*cap_pad*d_pad));
+    CHECK_CUDA_ERROR(cudaMemset(d_sqnorms_d, 0, sizeof(float)*cap_pad));
+    std::vector<FlashWorkItem> h_work;
+    h_work.reserve(max_work);
+
+    const uint32_t threads = 256;
+    const uint32_t blocks_n = (n + threads - 1) / threads;
+    const uint32_t blocks_k = (k_pad + threads - 1) / threads;
+    fill_value<<<blocks_k, threads>>>(d_plus, 1.0f, k_pad);
+    fill_value<<<blocks_k, threads>>>(d_minus, -1.0f, k_pad);
+
+    thrust::counting_iterator<flash_index_t> first(0);
+    thrust::counting_iterator<int32_t> first32(0);
+    auto e_begin = thrust::make_transform_iterator(first, RowOffsetOp{k_pad});
+    auto e_end = thrust::make_transform_iterator(first, RowEndOp{k_pad, static_cast<flash_index_t>(k)});
+    auto dists = thrust::make_transform_iterator(first, DeltaDistanceOp{d_F, d_inv_len, d_ctilde, d_clusters_len, k_pad});
+    auto mins = thrust::make_transform_iterator(d_argmin, ArgminValueOp{});
+
+    /* Temporary storage: the constructor's d_temp covers the argmin, the sums,
+     * and a sort of n pairs; the select needs its own size check */
+    size_t select_bytes = 0;
+    CHECK_CUDA_ERROR(cub::DeviceSelect::If(nullptr, select_bytes, first32, d_moved, d_num, static_cast<int>(n),
+                                           FlashMovedOp{d_labels, d_f_labels}));
+    void * d_select_temp;
+    CHECK_CUDA_ERROR(cudaMalloc(&d_select_temp, select_bytes));
+
+    const int row_vecs = static_cast<int>(d_pad*elem_bytes / sizeof(uint4));
+
+    /* F += sign * K(:, moved) Z^T for the labels (new: +1, old: -1) of the m moved points */
+    auto delta_pass = [&](const int m, const int32_t * d_point_labels, const float * d_sign, const int n_work_d) {
+        const int m_pad = round_up(static_cast<size_t>(m), FLASH_B);
+        const int m_blocks = m_pad / FLASH_B;
+        delta_gather_keys<<<(m + threads - 1)/threads, threads>>>(d_moved, d_point_labels, d_dkeys, m);
+        size_t b = temp_bytes;
+        CHECK_CUDA_ERROR(cub::DeviceRadixSort::SortPairs(d_temp, b, d_dkeys, d_dkeys_sorted, d_moved, d_dpos,
+                                                         m, 0, sort_end_bit));
+        const size_t count = static_cast<size_t>(m_pad)*row_vecs;
+        delta_gather_points<<<(count + 255)/256, 256>>>(d_dpos, d_dkeys_sorted,
+                                                        static_cast<const uint4*>(d_P), static_cast<uint4*>(d_Pd),
+                                                        d_sqnorms, d_sqnorms_d, d_clusters_d, m, m_pad, row_vecs);
+        block_cluster_range<<<(m_blocks + 255)/256, 256>>>(d_clusters_d, d_cfirst_d, d_clast_d, m, m_blocks);
+        flash_compute_E_cross(d_P, d_sqnorms, n_pad, d_Pd, precision, d_sqnorms_d, d_clusters_d, d_sign,
+                              d_cfirst_d, d_clast_d, d_work_d, n_work_d, d_F, m_pad, d_pad, k_pad, params);
+    };
+
+    auto full_pass = [&]() {
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_F, 0, sizeof(float)*n_pad*k_pad));
+        flash_compute_E(d_P, precision, d_sqnorms, d_clusters, d_plus, d_block_cfirst, d_block_clast,
+                        d_work, n_work, d_F, n_pad, d_pad, k_pad, params);
+        CHECK_CUDA_ERROR(cudaMemcpyAsync(d_f_labels, d_clusters, sizeof(int32_t)*n_pad, cudaMemcpyDeviceToDevice));
+    };
+
+    /* On entry the points are sorted by the initial labels (d_clusters) */
+    bool have_F = false;
+    int moved = 0;
+    uint32_t since_full = 0;
+
+    while (iter++ < maxiter) {
+
+        /* threshold 0: a full product in every iteration, also when no point moved */
+        const bool use_delta = have_F && delta.threshold > 0.0f && moved <= max_moved &&
+                               !(delta.refresh > 0 && since_full >= delta.refresh);
+        if (use_delta) {
+            if (moved > 0) {
+                const int m_blocks = round_up(static_cast<size_t>(moved), FLASH_B) / FLASH_B;
+                h_work.clear();
+                for (int j = 0; j < n_blocks; ++j) {
+                    for (int i = 0; i < m_blocks; i += FLASH_PAIRS) {
+                        h_work.push_back(FlashWorkItem{j, i, std::min(i + FLASH_PAIRS, m_blocks)});
+                    }
+                }
+                CHECK_CUDA_ERROR(cudaMemcpy(d_work_d, h_work.data(), sizeof(FlashWorkItem)*h_work.size(),
+                                            cudaMemcpyHostToDevice));
+                delta_pass(moved, d_labels, d_plus, static_cast<int>(h_work.size()));
+                delta_pass(moved, d_f_labels, d_minus, static_cast<int>(h_work.size()));
+                CHECK_CUDA_ERROR(cudaMemcpyAsync(d_f_labels, d_labels, sizeof(int32_t)*n, cudaMemcpyDeviceToDevice));
+            }
+            ++since_full;
+        } else {
+            if (have_F) {
+                sort_by_labels();
+            }
+            full_pass();
+            since_full = 0;
+            have_F = true;
+        }
+
+        compute_inv_len<<<blocks_k, threads>>>(d_clusters_len, d_inv_len, k, k_pad);
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_ctilde, 0, sizeof(float)*k_pad));
+        delta_accumulate_ctilde<<<blocks_n, threads>>>(d_F, d_f_labels, d_inv_len, d_ctilde, n, k_pad);
+
+        size_t b = temp_bytes;
+        CHECK_CUDA_ERROR(cub::DeviceSegmentedReduce::ArgMin(d_temp, b, dists, d_argmin,
+                                                            static_cast<int>(n), e_begin, e_end));
+
+        CHECK_CUDA_ERROR(cudaMemsetAsync(d_clusters_len, 0, sizeof(uint32_t)*k_pad));
+        update_clusters<<<blocks_n, threads>>>(d_argmin, d_labels, d_clusters_len, n);
+
+        b = temp_bytes;
+        CHECK_CUDA_ERROR(cub::DeviceReduce::Sum(d_temp, b, mins, d_cost, static_cast<int>(n)));
+        double h_cost = 0;
+        CHECK_CUDA_ERROR(cudaMemcpy(&h_cost, d_cost, sizeof(double), cudaMemcpyDeviceToHost));
+
+        /* Points that changed cluster */
+        b = select_bytes;
+        CHECK_CUDA_ERROR(cub::DeviceSelect::If(d_select_temp, b, first32, d_moved, d_num, static_cast<int>(n),
+                                               FlashMovedOp{d_labels, d_f_labels}));
+        int32_t h_num = 0;
+        CHECK_CUDA_ERROR(cudaMemcpy(&h_num, d_num, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        moved = h_num;
+
+        cost = static_cast<float>(h_cost);
+        score = h_cost + kernel_diag_sum;
+
+        {
+            CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+            const auto now = std::chrono::high_resolution_clock::now();
+            iter_seconds.push_back(std::chrono::duration<double>(now - iter_start).count());
+            iter_moved.push_back(static_cast<uint32_t>(moved));
+            iter_delta.push_back(use_delta ? 1 : 0);
+            iter_start = now;
+        }
+
+        if (iter == maxiter) {
+            break;
+        }
+
+        if (check_converged && (iter > 1) && (std::abs(cost - last_cost) < tol)) {
+            converged = iter;
+            break;
+        }
+
+        last_cost = cost;
+    }
+
+    /* Labels in input order: point perm[s] has the new label labels[s] */
+    std::vector<int32_t> h_perm(n), h_new(n);
+    CHECK_CUDA_ERROR(cudaMemcpy(h_perm.data(), d_perm, sizeof(int32_t)*n, cudaMemcpyDeviceToHost));
+    CHECK_CUDA_ERROR(cudaMemcpy(h_new.data(), d_labels, sizeof(int32_t)*n, cudaMemcpyDeviceToHost));
+    for (size_t s = 0; s < n; ++s) {
+        h_labels[h_perm[s]] = static_cast<uint32_t>(h_new[s]);
+    }
+    if (points != nullptr) {
+        for (size_t i = 0; i < n; ++i) {
+            points[i]->setCluster(h_labels[i]);
+        }
+    }
+
+    /* Error of the updated F: compare, in input order, with a full pass for
+     * the same labels (the labels that F holds) */
+    if (delta.check) {
+        const size_t count = static_cast<size_t>(n)*k_pad;
+        float * d_Fa;
+        float * d_Fb;
+        CHECK_CUDA_ERROR(cudaMalloc(&d_Fa, sizeof(float)*count));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_Fb, sizeof(float)*count));
+        delta_unsort<<<(count + 255)/256, 256>>>(d_F, d_perm, d_Fa, n, k_pad);
+        CHECK_CUDA_ERROR(cudaMemcpy(d_labels, d_f_labels, sizeof(int32_t)*n, cudaMemcpyDeviceToDevice));
+        sort_by_labels();
+        full_pass();
+        delta_unsort<<<(count + 255)/256, 256>>>(d_F, d_perm, d_Fb, n, k_pad);
+        CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+        thrust::counting_iterator<size_t> idx(0);
+        delta_error = thrust::transform_reduce(thrust::device, idx, idx + count, FlashAbsDiffOp{d_Fa, d_Fb}, 0.0,
+                                               thrust::maximum<double>());
+        delta_scale = thrust::transform_reduce(thrust::device, idx, idx + count, FlashAbsOp{d_Fb}, 0.0,
+                                               thrust::maximum<double>());
+        CHECK_CUDA_ERROR(cudaFree(d_Fa));
+        CHECK_CUDA_ERROR(cudaFree(d_Fb));
+    }
+
+    CHECK_CUDA_ERROR(cudaFree(d_select_temp));
+    CHECK_CUDA_ERROR(cudaFree(d_f_labels));
+    CHECK_CUDA_ERROR(cudaFree(d_moved));
+    CHECK_CUDA_ERROR(cudaFree(d_num));
+    CHECK_CUDA_ERROR(cudaFree(d_dkeys));
+    CHECK_CUDA_ERROR(cudaFree(d_dkeys_sorted));
+    CHECK_CUDA_ERROR(cudaFree(d_dpos));
+    CHECK_CUDA_ERROR(cudaFree(d_Pd));
+    CHECK_CUDA_ERROR(cudaFree(d_sqnorms_d));
+    CHECK_CUDA_ERROR(cudaFree(d_clusters_d));
+    CHECK_CUDA_ERROR(cudaFree(d_cfirst_d));
+    CHECK_CUDA_ERROR(cudaFree(d_clast_d));
+    CHECK_CUDA_ERROR(cudaFree(d_work_d));
+    CHECK_CUDA_ERROR(cudaFree(d_plus));
+    CHECK_CUDA_ERROR(cudaFree(d_minus));
 
     return converged;
 }
@@ -777,6 +1149,57 @@ void FlashKmeans::affinity_sums(float * d_F)
     const size_t count = n*k;
     unsort_rows<<<(count + 255)/256, 256>>>(d_E, d_perm, d_F, n, k, k_pad);
     CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+}
+
+
+void FlashKmeans::stacked_delta(const int32_t * d_rows_sorted, const int32_t * d_points, const int M,
+                                const bool plus, float * d_F, const uint32_t R, const size_t max_entries)
+{
+    if (M <= 0) {
+        return;
+    }
+    if (d_sd_P == nullptr) {
+        sd_cap_pad = std::max(round_up(max_entries, FLASH_B), FLASH_B);
+        sd_R = R;
+        const int cap_blocks = sd_cap_pad / FLASH_B;
+        const size_t max_work = static_cast<size_t>(n_blocks)*((cap_blocks + FLASH_PAIRS - 1)/FLASH_PAIRS);
+        CHECK_CUDA_ERROR(cudaMalloc(&d_sd_P, elem_bytes*sd_cap_pad*d_pad));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_sd_sqnorms, sizeof(float)*sd_cap_pad));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_sd_clusters, sizeof(int32_t)*sd_cap_pad));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_sd_cfirst, sizeof(int32_t)*cap_blocks));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_sd_clast, sizeof(int32_t)*cap_blocks));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_sd_work, sizeof(FlashWorkItem)*max_work));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_sd_plus, sizeof(float)*R));
+        CHECK_CUDA_ERROR(cudaMalloc(&d_sd_minus, sizeof(float)*R));
+        /* Zero: the padding rows of the last block must hold finite values */
+        CHECK_CUDA_ERROR(cudaMemset(d_sd_P, 0, elem_bytes*sd_cap_pad*d_pad));
+        CHECK_CUDA_ERROR(cudaMemset(d_sd_sqnorms, 0, sizeof(float)*sd_cap_pad));
+        fill_value<<<(R + 255)/256, 256>>>(d_sd_plus, 1.0f, R);
+        fill_value<<<(R + 255)/256, 256>>>(d_sd_minus, -1.0f, R);
+    }
+    if (M > sd_cap_pad || R != sd_R) {
+        throw std::logic_error("FlashKmeans::stacked_delta: more entries or other R than in the first call");
+    }
+    const int m_pad = round_up(static_cast<size_t>(M), FLASH_B);
+    const int m_blocks = m_pad / FLASH_B;
+    const int row_vecs = static_cast<int>(d_pad*elem_bytes / sizeof(uint4));
+    const size_t count = static_cast<size_t>(m_pad)*row_vecs;
+    delta_gather_points<<<(count + 255)/256, 256>>>(d_points, d_rows_sorted,
+                                                    static_cast<const uint4*>(d_P0), static_cast<uint4*>(d_sd_P),
+                                                    d_sqnorms0, d_sd_sqnorms, d_sd_clusters, M, m_pad, row_vecs);
+    block_cluster_range<<<(m_blocks + 255)/256, 256>>>(d_sd_clusters, d_sd_cfirst, d_sd_clast, M, m_blocks);
+    std::vector<FlashWorkItem> work;
+    for (int j = 0; j < n_blocks; ++j) {
+        for (int i = 0; i < m_blocks; i += FLASH_PAIRS) {
+            work.push_back(FlashWorkItem{j, i, std::min(i + FLASH_PAIRS, m_blocks)});
+        }
+    }
+    CHECK_CUDA_ERROR(cudaMemcpy(d_sd_work, work.data(), sizeof(FlashWorkItem)*work.size(), cudaMemcpyHostToDevice));
+    /* Rows: all points in input order (d_P0). The kernel's column count is R:
+     * it writes only the columns of the rows of V in the list. */
+    flash_compute_E_cross(d_P0, d_sqnorms0, n_pad, d_sd_P, precision, d_sd_sqnorms, d_sd_clusters,
+                          plus ? d_sd_plus : d_sd_minus, d_sd_cfirst, d_sd_clast, d_sd_work,
+                          static_cast<int>(work.size()), d_F, m_pad, d_pad, static_cast<int>(R), params);
 }
 
 

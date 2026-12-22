@@ -157,7 +157,15 @@ Result stacked_result(const size_t n, const uint32_t k, const Options& options, 
     std::unique_ptr<AffinitySums> affinity = make(layout.R);
     result.init_seconds = seconds_since(t0);
     const auto t1 = std::chrono::high_resolution_clock::now();
-    std::vector<StackedRunResult> runs = run_stacked(*affinity, n, layout, init, stacked_options(options, ncut));
+    StackedOptions so = stacked_options(options, ncut);
+    so.delta = options.delta;
+    so.delta_threshold = options.delta_threshold;
+    if (options.delta || options.record_times) {
+        so.iter_seconds = &result.iter_seconds;
+        so.iter_moved = &result.iter_moved;
+        so.iter_delta = &result.iter_delta;
+    }
+    std::vector<StackedRunResult> runs = run_stacked(*affinity, n, layout, init, so);
     result.run_seconds = seconds_since(t1);
     result.run_k = ks;
     for (StackedRunResult& r : runs) {
@@ -230,12 +238,24 @@ Result fit(const float * points, const size_t n, const uint32_t d, const uint32_
         if (const int32_t * init = init_labels(n, options)) {
             km.set_labels(init);
         }
+        FlashKmeans::DeltaOptions dopt;
+        dopt.enabled = options.delta;
+        dopt.threshold = (options.delta_threshold >= 0.0f) ? options.delta_threshold : 0.25f;
+        dopt.refresh = options.delta_refresh;
+        dopt.check = options.delta_check;
+        km.set_delta(dopt);
+        km.set_record_times(options.record_times);
         result.init_seconds = seconds_since(t0);
         const auto t1 = std::chrono::high_resolution_clock::now();
         result.n_iter = km.run(options.max_iter, options.check_converged);
         result.run_seconds = seconds_since(t1);
         result.score = km.get_score();
         result.labels = km.get_labels();
+        result.iter_seconds = km.iter_seconds;
+        result.iter_moved = km.iter_moved;
+        result.iter_delta = km.iter_delta;
+        result.delta_error = km.delta_error;
+        result.delta_scale = km.delta_scale;
     } else {
         KernelParams params;
         params.gamma = gamma;
@@ -245,12 +265,26 @@ Result fit(const float * points, const size_t n, const uint32_t d, const uint32_
         if (const int32_t * init = init_labels(n, options)) {
             km.set_initial_labels(init);
         }
+        Kmeans::DeltaOptions dopt;
+        dopt.enabled = options.delta;
+        dopt.threshold = (options.delta_threshold >= 0.0f) ? options.delta_threshold : 0.5f;
+        dopt.refresh = options.delta_refresh;
+        dopt.check = options.delta_check;
+        dopt.record_labels = options.record_labels;
+        km.set_delta(dopt);
+        km.set_record_times(options.record_times);
         result.init_seconds = seconds_since(t0);
         const auto t1 = std::chrono::high_resolution_clock::now();
         result.n_iter = km.run(options.max_iter, options.check_converged);
         result.run_seconds = seconds_since(t1);
         result.score = km.get_score();
         result.labels = km.get_labels();
+        result.iter_seconds = km.iter_seconds;
+        result.iter_moved = km.iter_moved;
+        result.iter_delta = km.iter_delta;
+        result.iter_labels = km.iter_labels;
+        result.delta_error = km.delta_error;
+        result.delta_scale = km.delta_scale;
     }
     return result;
 }

@@ -48,6 +48,16 @@ struct Options
     bool force_stacked = false;          // use the stacked code also for one run (for benchmarks)
     std::string stacked_encoding = "plain";  // experimental: "tree" stores rows of V as differences to parent rows
                                              // (not for FlashKKM)
+    /* Experimental delta-V mode (fit with one run only): keep the unnormalized
+     * sums F = K Z^T and update them with the points that changed cluster
+     * (kmeans.cuh, flash_kmeans.cuh). */
+    bool delta = false;
+    float delta_threshold = -1.0f;       // delta update if at most this fraction of the points moved
+                                         // (< 0: 0.5 for popcorn, 0.25 for flash; at most 0.5)
+    uint32_t delta_refresh = 0;          // > 0: a full product after this number of delta updates in a row
+    bool delta_check = false;            // compare F with a full product after the last iteration
+    bool record_labels = false;          // delta mode, popcorn: labels of every iteration (iter_labels)
+    bool record_times = false;           // seconds of every iteration (iter_seconds)
     /* Standard k-means (fit_kmeans*) */
     std::string precision = "tf32";      // dense points: "tf32", "fp32", or "fp16" (FP16 inputs, FP32 accumulation)
     std::string v_format = "auto";       // cluster indicator V in the update: "auto", "dense", "sparse"
@@ -81,6 +91,13 @@ struct Result
     std::vector<double> run_ncut;
     std::vector<uint64_t> run_n_iter;
     uint32_t best_run = 0;      // n_runs > 1: the run in labels, score, ncut, n_iter
+    /* fit with record_times or delta: one entry per iteration */
+    std::vector<double> iter_seconds;
+    std::vector<uint32_t> iter_moved;    // delta: points that changed cluster in the iteration
+    std::vector<uint8_t> iter_delta;     // delta: 1 if the iteration used a delta update
+    std::vector<int32_t> iter_labels;    // record_labels: iterations x n
+    double delta_error = 0.0;            // delta_check: max |F - F_full| and max |F_full|
+    double delta_scale = 0.0;
 };
 
 /* Points: row-major n x d float32 array in host memory */

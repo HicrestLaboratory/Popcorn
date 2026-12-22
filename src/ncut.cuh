@@ -38,6 +38,22 @@ struct StackedV
     const char * h_in_v;         // instance t has rows in V
 };
 
+/* Experimental: difference of two stacked indicators (stacked.cuh, delta
+ * mode). M moved (instance, point) pairs; entry e < M is +1 in the new row of
+ * the pair, entry M + e is -1 in its old row. Each half is sorted by row. */
+struct StackedDelta
+{
+    int32_t M;
+    size_t max_entries;              // largest M of the run (buffer sizes)
+    const int32_t * d_rows;          // 2M rows of V
+    const int32_t * d_cols;          // 2M points
+    const int32_t * d_rowptr_plus;   // R + 1 offsets into the first half
+    const int32_t * d_rowptr_minus;  // R + 1 offsets into the second half
+    const float * d_ones;            // at least M values 1
+    uint32_t R;
+    size_t n;
+};
+
 /* A symmetric matrix (an affinity A, or a kernel matrix K), used only through
  * these operations (device arrays) */
 class AffinitySums
@@ -58,6 +74,17 @@ class AffinitySums
     /* True if sums_stacked uses V only through a product linear in V (then V
      * may have values other than 1, for example the tree encoding) */
     virtual bool linear_in_v() const { return true; }
+    /* Delta mode of the stacked runs. Largest number of moved (instance,
+     * point) pairs for which the delta update is used, for `active` instances
+     * in V (threshold < 0: the default of the class). 0: not supported. */
+    virtual size_t delta_max_entries(size_t, uint32_t, float) const { return 0; }
+    /* Largest number of pairs that sums_stacked_delta accepts for s instances (buffer sizes) */
+    virtual size_t delta_capacity(size_t, uint32_t) const { return 0; }
+    /* F += A (V_new - V_old)^T. d_F has at least n + 128 rows. */
+    virtual void sums_stacked_delta(const StackedDelta&, float *)
+    {
+        throw std::logic_error("sums_stacked_delta is not supported by this affinity");
+    }
 };
 
 /* A = kappa(X X^T) from points (row-major n x d, host; z-score normalized if

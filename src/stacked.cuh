@@ -54,6 +54,20 @@ struct StackedOptions
      * are linear in V (not FlashKKM), and R^2 <= 2^26. An iteration uses it
      * only if the encoded V has fewer than 0.9 times the nonzeros. */
     bool tree = false;
+    /* Experimental delta mode: F is kept between iterations and updated with
+     * the (instance, point) pairs that changed cluster, F += A (V_new -
+     * V_old)^T, when their number is at most the limit of the affinity
+     * (AffinitySums::delta_max_entries; delta_threshold < 0: its default).
+     * Otherwise a full product. The clusters are then renumbered (match) only
+     * before the first iteration. Affinities without sums_stacked_delta use
+     * full products. */
+    bool delta = false;
+    float delta_threshold = -1.0f;
+    /* If not null: per iteration, the seconds (with a device synchronization),
+     * the moved pairs of the update, and 1 if it was a delta update */
+    std::vector<double> * iter_seconds = nullptr;
+    std::vector<uint32_t> * iter_moved = nullptr;
+    std::vector<uint8_t> * iter_delta = nullptr;
 };
 
 /* Initial clusters: either labels (s x n, instance-major, values in [0, k_t)),

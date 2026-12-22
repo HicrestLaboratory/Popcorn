@@ -9,6 +9,7 @@
 #include <map>
 #include <unordered_set>
 #include <cublas_v2.h>
+#include <chrono>
 
 #include <raft/core/device_resources.hpp>
 #include <raft/core/host_mdarray.hpp>
@@ -404,6 +405,11 @@ void Kmeans::load_labels(const std::vector<int32_t>& h_clusters)
 
 uint64_t Kmeans::run (uint64_t maxiter, bool check_converged)
 {
+    if (delta.enabled) {
+        return run_delta(maxiter, check_converged);
+    }
+    iter_seconds.clear();
+    auto iter_start = std::chrono::high_resolution_clock::now();
 
     uint64_t converged = maxiter;
     uint64_t iter = 0;
@@ -573,6 +579,12 @@ uint64_t Kmeans::run (uint64_t maxiter, bool check_converged)
         cost = d_score.value(stream);
         score = static_cast<double>(cost) + kernel_diag_sum;
         CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+
+        if (record_times) {
+            const auto now = std::chrono::high_resolution_clock::now();
+            iter_seconds.push_back(std::chrono::duration<double>(now - iter_start).count());
+            iter_start = now;
+        }
 
         if (iter==maxiter) {
             break;

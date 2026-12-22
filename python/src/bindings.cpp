@@ -35,6 +35,23 @@ py::dict to_dict(const popcorn::Result& result)
     d["init_seconds"] = result.init_seconds;
     d["run_seconds"] = result.run_seconds;
     d["ncut"] = result.ncut;
+    if (!result.iter_seconds.empty()) {
+        d["iter_seconds"] = py::array_t<double>(static_cast<py::ssize_t>(result.iter_seconds.size()),
+                                                result.iter_seconds.data());
+        d["iter_moved"] = py::array_t<uint32_t>(static_cast<py::ssize_t>(result.iter_moved.size()),
+                                                result.iter_moved.data());
+        d["iter_delta"] = py::array_t<uint8_t>(static_cast<py::ssize_t>(result.iter_delta.size()),
+                                               result.iter_delta.data());
+        d["delta_error"] = result.delta_error;
+        d["delta_scale"] = result.delta_scale;
+        if (!result.iter_labels.empty()) {
+            const py::ssize_t n = static_cast<py::ssize_t>(result.labels.size());
+            const py::ssize_t t = static_cast<py::ssize_t>(result.iter_labels.size()) / n;
+            py::array_t<int32_t> il({t, n});
+            std::copy(result.iter_labels.begin(), result.iter_labels.end(), il.mutable_data());
+            d["iter_labels"] = il;
+        }
+    }
     if (!result.run_k.empty()) {
         const size_t s = result.run_k.size();
         const size_t n = result.run_labels[0].size();
@@ -123,11 +140,39 @@ void set_stacked(popcorn::Options& options, const py::object& stacked)
     }
 }
 
+/* Experimental delta-V mode and per-iteration records: None, or a dict with
+ * enabled, threshold, refresh, check, record_labels, record_times */
+void set_delta(popcorn::Options& options, const py::object& delta)
+{
+    if (delta.is_none()) {
+        return;
+    }
+    const py::dict s = py::cast<py::dict>(delta);
+    if (s.contains("enabled")) {
+        options.delta = py::cast<bool>(s["enabled"]);
+    }
+    if (s.contains("threshold")) {
+        options.delta_threshold = py::cast<float>(s["threshold"]);
+    }
+    if (s.contains("refresh")) {
+        options.delta_refresh = py::cast<uint32_t>(s["refresh"]);
+    }
+    if (s.contains("check")) {
+        options.delta_check = py::cast<bool>(s["check"]);
+    }
+    if (s.contains("record_labels")) {
+        options.record_labels = py::cast<bool>(s["record_labels"]);
+    }
+    if (s.contains("record_times")) {
+        options.record_times = py::cast<bool>(s["record_times"]);
+    }
+}
+
 py::dict fit(const FloatArray& X, const uint32_t n_clusters, const std::string& algorithm,
              const std::string& kernel, const double gamma, const double coef0, const int degree,
              const bool zscore, const bool fp16, const uint64_t max_iter, const double tol,
              const bool check_convergence, const int device,
-                const py::object& init_labels, const py::object& stacked)
+                const py::object& init_labels, const py::object& stacked, const py::object& delta)
 {
     if (X.ndim() != 2) {
         throw std::invalid_argument("X must be a 2-D array (n_samples, n_features)");
@@ -136,6 +181,7 @@ py::dict fit(const FloatArray& X, const uint32_t n_clusters, const std::string& 
                                                   max_iter, tol, check_convergence, device);
     set_init_labels(options, init_labels);
     set_stacked(options, stacked);
+    set_delta(options, delta);
     const size_t n = static_cast<size_t>(X.shape(0));
     const uint32_t d = static_cast<uint32_t>(X.shape(1));
     const float * data = X.data();
@@ -491,7 +537,7 @@ PYBIND11_MODULE(_popcorn, m)
           py::arg("coef0") = 1.0, py::arg("degree") = 2, py::arg("zscore") = false, py::arg("fp16") = false,
           py::arg("max_iter") = 300, py::arg("tol") = 1e-4, py::arg("check_convergence") = true,
           py::arg("device") = 0, py::arg("init_labels") = py::none(),
-          py::arg("stacked") = py::none());
+          py::arg("stacked") = py::none(), py::arg("delta") = py::none());
 
     m.def("fit_precomputed", &fit_precomputed,
           "Cluster with a precomputed symmetric kernel matrix K (float32, n x n; Popcorn). Returns a "

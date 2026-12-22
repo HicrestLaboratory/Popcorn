@@ -16,6 +16,7 @@ endif()
 # target_link_libraries(<target> PRIVATE Popcorn::popcorn).
 add_library(popcorn
   kmeans.cu
+  kmeans_delta.cu
   cuda_utils.cu
   kernels/argmin.cu
   kernels/centroids.cu
